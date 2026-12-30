@@ -10,7 +10,7 @@ import { checkRateLimit } from "../utils/rate-limit.js"
 import type { HeadlessModelAccess } from "@openwork-ee/headless-protocol"
 import { organizationCloudModelSelection } from "../workbot/model.js"
 import { cloudAgentGatewayAccess } from "../workbot/gateway-model.js"
-import { isWorkbotManagedLuna } from "@openwork/types/den/workbot-settings"
+import { isWorkbotManagedModel, isWorkbotPaidModel } from "@openwork/types/den/workbot-settings"
 import { workbotManagedLunaAccess } from "../workbot/managed-luna.js"
 import { indexCapabilityForTurn, type HeadlessIndexKind } from "./session-index.js"
 
@@ -120,9 +120,10 @@ export async function mintHeadlessTurnCredentials(input: {
   memberId?: string
 }): Promise<{ token: string; tokenId: string; expiresAt: Date; resumeGrant?: string; modelAccess?: HeadlessModelAccess; indexCapability?: string }> {
   const authorizedAt = new Date()
-  const modelAccess = input.indexKind === "workbot" && input.model && isWorkbotManagedLuna(input.model)
-    ? await workbotManagedLunaAccess(input, input.model)
-    : await cloudAgentGatewayAccess(input, input.model ?? await organizationCloudModelSelection(input) ?? "")
+  const selectedModel = input.model ?? await organizationCloudModelSelection(input) ?? ""
+  const modelAccess = (input.indexKind === "workbot" && input.model && isWorkbotManagedModel(input.model)) || isWorkbotPaidModel(selectedModel)
+    ? await workbotManagedLunaAccess(input, input.model ?? selectedModel)
+    : await cloudAgentGatewayAccess(input, selectedModel)
   const minted = await mintHeadlessRunMcpToken(input)
   const resumeGrant = await resumeGrantForTurn({ ...input, authorizedAt })
   const indexCapability = await indexCapabilityForTurn(input)
@@ -233,7 +234,7 @@ export async function exchangeHeadlessResumeGrant(
   if (input.modelAccessRequired) {
     if (!input.model) return { ok: false, status: 403, error: "model_unavailable" }
     try {
-      modelAccess = await (isWorkbotManagedLuna(input.model) ? workbotManagedLunaAccess : cloudAgentGatewayAccess)(row, input.model)
+      modelAccess = await (isWorkbotManagedModel(input.model) ? workbotManagedLunaAccess : cloudAgentGatewayAccess)(row, input.model)
     } catch {
       return { ok: false, status: 403, error: "model_unavailable" }
     }

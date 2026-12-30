@@ -52,8 +52,8 @@ export function createModelProbe(config: Config, transport: typeof fetch = fetch
       const raw = Buffer.concat(chunks).toString("utf8")
       if (response.ok) {
         try {
-          const envelope = z.object({ model: modelId.optional() }).safeParse(JSON.parse(raw))
-          const id = envelope.success ? envelope.data.model : undefined
+          const envelope = z.object({ model: modelId.optional(), modelVersion: modelId.optional() }).safeParse(JSON.parse(raw))
+          const id = envelope.success ? envelope.data.model ?? envelope.data.modelVersion : undefined
           if (id && !id.includes(apiKey) && !apiKey.includes(id) && !/^(?:sk-|ow_|key[-_])/i.test(id)) reportedModel = id
         } catch {}
       }

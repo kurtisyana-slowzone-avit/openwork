@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import { HEADLESS_SESSION_HEADER } from "@openwork/types/den/workbot-usage"
 import { z } from "zod"
 import type { DesktopView, HeadlessModelAccess, Message, ToolCall, ToolSpec } from "./types.js"
@@ -6,6 +7,7 @@ export function createModelAdapter(access: HeadlessModelAccess, options: { maxOu
   const config = { ...options, baseUrl: access.baseUrl, headers: access.headers }
   const client = access.protocol === "anthropic" ? anthropicModel(config)
     : access.protocol === "openai-responses" ? openAIResponsesModel(config)
+    : access.protocol === "google" ? googleModel(config)
     : openAIModel(config)
   return access.model ? { ...client, complete: request => client.complete({ ...request, model: access.model ?? request.model }) } : client
 }
@@ -125,6 +127,7 @@ async function openResponse(input: {
   headers: Record<string, string>
   body: unknown
   signal: AbortSignal
+  stream?: boolean
 }): Promise<Response> {
   let lastError: ModelError | undefined
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
@@ -145,7 +148,7 @@ async function openResponse(input: {
       lastError = new ModelError("model_unreachable", "The AI gateway could not be reached.", true)
       continue
     }
-    const streamed = (input.body as { stream?: unknown } | null)?.stream === true
+    const streamed = input.stream ?? ((input.body as { stream?: unknown } | null)?.stream === true)
     if (response.ok && streamed) {
       clearTimeout(started)
       return abortWhenIdle(response, deadline)
@@ -1031,18 +1034,452 @@ export function openAIResponsesModel(options: { baseUrl: string; maxOutputTokens
   }
 }
 
+export const GOOGLE_SKIP_THOUGHT_SIGNATURE = "skip_thought_signature_validator"
+
+const GOOGLE_STRING_FORMATS = new Set(["enum", "date-time"])
+const GOOGLE_NUMBER_FORMATS = new Set(["int32", "int64", "float", "double"])
+const GOOGLE_MAX_SCHEMA_DEPTH = 32
+const GOOGLE_MAX_SIGNATURES = 500
+const TRANSIENT_GOOGLE_ERRORS: ReadonlySet<string> = new Set([
+  "UNAVAILABLE",
+  "RESOURCE_EXHAUSTED",
+  "INTERNAL",
+  "DEADLINE_EXCEEDED",
+  "429",
+  "500",
+  "503",
+])
+
+type JsonObject = Record<string, unknown>
+
+function isJsonObject(value: unknown): value is JsonObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function resolveSchemaRef(ref: string, root: JsonObject): JsonObject | null {
+  const match = /^#\/(\$defs|definitions)\/(.+)$/.exec(ref)
+  if (!match) return null
+  const defs = root[match[1] ?? ""]
+  const name = (match[2] ?? "").replace(/~1/g, "/").replace(/~0/g, "~")
+  const target = isJsonObject(defs) ? defs[name] : undefined
+  return isJsonObject(target) ? target : null
+}
+
+function sanitizeGoogleSchemaNode(value: unknown, root: JsonObject, depth: number): JsonObject {
+  if (!isJsonObject(value) || depth > GOOGLE_MAX_SCHEMA_DEPTH) return {}
+  let schema = value
+  if (typeof schema.$ref === "string") {
+    const target = resolveSchemaRef(schema.$ref, root)
+    if (!target) return typeof schema.description === "string" ? { description: schema.description } : {}
+    const { $ref: _ref, ...rest } = schema
+    schema = { ...target, ...rest }
+  }
+  if (Array.isArray(schema.allOf)) {
+    const { allOf, ...rest } = schema
+    const merged: JsonObject = { ...rest }
+    for (const part of allOf) {
+      const resolved = sanitizeGoogleSchemaNode(part, root, depth + 1)
+      for (const [key, child] of Object.entries(resolved)) {
+        if (key === "properties" && isJsonObject(child)) {
+          merged.properties = { ...(isJsonObject(merged.properties) ? merged.properties : {}), ...child }
+        } else if (key === "required" && Array.isArray(child)) {
+          merged.required = [...(Array.isArray(merged.required) ? merged.required : []), ...child]
+        } else if (merged[key] === undefined) {
+          merged[key] = child
+        }
+      }
+    }
+    schema = merged
+  }
+
+  const out: JsonObject = {}
+  const arrayItems = () => sanitizeGoogleSchemaNode(Array.isArray(schema.items) ? schema.items[0] : schema.items, root, depth + 1)
+  let type: unknown = schema.type
+  let typeUnion = false
+  if (Array.isArray(type)) {
+    const types = type.filter((item): item is string => typeof item === "string")
+    if (types.includes("null")) out.nullable = true
+    const rest = types.filter((item) => item !== "null")
+    if (rest.length === 1) type = rest[0]
+    else {
+      type = undefined
+      if (rest.length > 1) {
+        typeUnion = true
+        out.anyOf = rest.map((item) => item === "array" ? { type: item, items: arrayItems() } : { type: item })
+      }
+    }
+  }
+  if (typeof type === "string" && type !== "null") out.type = type
+  if (type === "null") out.nullable = true
+  if (typeof schema.description === "string") out.description = schema.description
+  if (typeof schema.title === "string") out.title = schema.title
+  if (schema.nullable === true) out.nullable = true
+  if (typeof schema.format === "string") {
+    if ((type === "string" && GOOGLE_STRING_FORMATS.has(schema.format)) || ((type === "integer" || type === "number") && GOOGLE_NUMBER_FORMATS.has(schema.format))) {
+      out.format = schema.format
+    }
+  }
+  const enumValues = Array.isArray(schema.enum) ? schema.enum : schema.const !== undefined ? [schema.const] : null
+  if (enumValues) {
+    const strings = enumValues.filter((item): item is string => typeof item === "string")
+    if (strings.length && strings.length === enumValues.filter((item) => item !== null).length) {
+      out.enum = strings
+      if (out.type === undefined) out.type = "string"
+      if (enumValues.includes(null)) out.nullable = true
+    }
+  }
+  for (const key of ["minimum", "maximum", "minItems", "maxItems", "minLength", "maxLength"]) {
+    if (typeof schema[key] === "number") out[key] = schema[key]
+  }
+  if (typeof schema.pattern === "string") out.pattern = schema.pattern
+  if (isJsonObject(schema.properties)) {
+    const properties: JsonObject = {}
+    for (const [name, child] of Object.entries(schema.properties)) {
+      properties[name] = sanitizeGoogleSchemaNode(child, root, depth + 1)
+    }
+    out.properties = properties
+    if (out.type === undefined) out.type = "object"
+    if (Array.isArray(schema.required)) {
+      const required = [...new Set(schema.required.filter((name): name is string => typeof name === "string" && Object.hasOwn(properties, name)))]
+      if (required.length) out.required = required
+    }
+  }
+  if (schema.items !== undefined && !typeUnion && (out.type === undefined || out.type === "array")) {
+    out.items = arrayItems()
+    out.type = "array"
+  } else if (out.type === "array") {
+    out.items = {}
+  }
+  const unions = Array.isArray(schema.anyOf) ? schema.anyOf : Array.isArray(schema.oneOf) ? schema.oneOf : null
+  if (unions) {
+    const nonNull = unions.filter((item) => !(isJsonObject(item) && item.type === "null"))
+    if (nonNull.length !== unions.length) out.nullable = true
+    const variants = nonNull.map((item) => sanitizeGoogleSchemaNode(item, root, depth + 1))
+    if (variants.length === 1) {
+      for (const [key, child] of Object.entries(variants[0] ?? {})) {
+        if (out[key] === undefined) out[key] = child
+      }
+    } else if (variants.length > 1) {
+      out.anyOf = variants
+    }
+  }
+  return out
+}
+
+export function sanitizeGoogleSchema(schema: unknown): JsonObject {
+  return isJsonObject(schema) ? sanitizeGoogleSchemaNode(schema, schema, 0) : {}
+}
+
+type GooglePart =
+  | { text: string }
+  | { inlineData: { mimeType: string; data: string } }
+  | { functionCall: { name: string; args: Record<string, unknown> }; thoughtSignature?: string }
+  | { functionResponse: { name: string; response: Record<string, unknown> } }
+type GoogleContent = { role: "user" | "model"; parts: GooglePart[] }
+
+function pushGoogleContent(out: GoogleContent[], role: "user" | "model", parts: GooglePart[]) {
+  if (!parts.length) return
+  const last = out[out.length - 1]
+  if (last && last.role === role) last.parts.push(...parts)
+  else out.push({ role, parts })
+}
+
+export function toGoogleContents(
+  messages: readonly Message[],
+  thoughtSignatures?: ReadonlyMap<string, string>,
+): GoogleContent[] {
+  const out: GoogleContent[] = []
+  for (const message of normalizeTranscript(messages).messages) {
+    if (message.role === "user") {
+      const parts: GooglePart[] = [
+        ...(message.documents ?? []).map((document) => ({ inlineData: { mimeType: document.mediaType, data: document.data } })),
+        ...(message.images ?? []).map((image) => ({ inlineData: { mimeType: image.mediaType, data: image.data } })),
+        ...(message.text ? [{ text: message.text }] : []),
+      ]
+      pushGoogleContent(out, "user", parts)
+    } else if (message.role === "assistant") {
+      const parts: GooglePart[] = []
+      if (message.text.trim()) parts.push({ text: message.text })
+      let signed = false
+      const calls: Array<{ functionCall: { name: string; args: Record<string, unknown> }; thoughtSignature?: string }> = []
+      for (const call of message.toolCalls) {
+        const signature = thoughtSignatures?.get(call.id)
+        const part: { functionCall: { name: string; args: Record<string, unknown> }; thoughtSignature?: string } = {
+          functionCall: { name: call.name, args: call.input },
+        }
+        if (signature) {
+          part.thoughtSignature = signature
+          signed = true
+        }
+        calls.push(part)
+      }
+      if (calls[0] && !signed) calls[0].thoughtSignature = GOOGLE_SKIP_THOUGHT_SIGNATURE
+      parts.push(...calls)
+      pushGoogleContent(out, "model", parts)
+    } else if (message.role === "tool") {
+      const parts: GooglePart[] = [
+        {
+          functionResponse: {
+            name: message.name,
+            response: message.isError ? { error: message.output } : { result: message.output },
+          },
+        },
+      ]
+      if (message.images?.length || message.documents?.length) {
+        parts.push({ text: `${message.documents?.length ? "Files" : "Images"} returned by ${message.name}:` })
+        for (const image of message.images ?? []) parts.push({ inlineData: { mimeType: image.mediaType, data: image.data } })
+        for (const document of message.documents ?? []) parts.push({ inlineData: { mimeType: document.mediaType, data: document.data } })
+      }
+      pushGoogleContent(out, "user", parts)
+    }
+  }
+  return out
+}
+
+const googlePart = z
+  .object({
+    text: z.string().optional(),
+    thought: z.boolean().optional(),
+    thoughtSignature: z.string().optional(),
+    functionCall: z
+      .object({
+        id: z.string().optional(),
+        name: z.string(),
+        args: z.record(z.string(), z.unknown()).optional(),
+      })
+      .loose()
+      .optional(),
+  })
+  .loose()
+
+const googleUsage = z
+  .object({
+    promptTokenCount: z.number().optional(),
+    candidatesTokenCount: z.number().optional(),
+    thoughtsTokenCount: z.number().optional(),
+    cachedContentTokenCount: z.number().optional(),
+  })
+  .loose()
+
+const googleError = z
+  .object({
+    code: z.union([z.number(), z.string()]).optional(),
+    status: z.string().optional(),
+    message: z.string().optional(),
+  })
+  .loose()
+
+const googleResponse = z
+  .object({
+    modelVersion: z.string().nullish(),
+    candidates: z
+      .array(
+        z
+          .object({
+            content: z.object({ parts: z.array(googlePart).optional() }).loose().optional(),
+            finishReason: z.string().nullish(),
+          })
+          .loose(),
+      )
+      .optional(),
+    promptFeedback: z.object({ blockReason: z.string().optional() }).loose().optional(),
+    usageMetadata: googleUsage.nullable().optional(),
+    error: googleError.optional(),
+  })
+  .loose()
+
+function rememberThoughtSignature(store: Map<string, string>, id: string, signature: string) {
+  if (store.size >= GOOGLE_MAX_SIGNATURES) {
+    const oldest = store.keys().next().value
+    if (oldest !== undefined) store.delete(oldest)
+  }
+  store.set(id, signature)
+}
+
+function googleToolCallFromPart(
+  part: z.infer<typeof googlePart>,
+  signatures: Map<string, string>,
+): ToolCall | null {
+  const call = part.functionCall
+  if (!call) return null
+  const id = call.id || `call_${randomUUID().replace(/-/g, "")}`
+  if (typeof part.thoughtSignature === "string" && part.thoughtSignature) {
+    rememberThoughtSignature(signatures, id, part.thoughtSignature)
+  }
+  return { id, name: call.name, input: call.args ?? {} }
+}
+
+function emitGoogleTool(onTool: OnTool, call: ToolCall) {
+  const rawDescription = call.input.description
+  const description = typeof rawDescription === "string" && rawDescription.trim() ? rawDescription : undefined
+  const rawView = call.input.view
+  const view: DesktopView | undefined = rawView === "browser" || rawView === "computer" ? rawView : undefined
+  onTool(call.name, description, view)
+}
+
+function googleErrorFromPayload(error: z.infer<typeof googleError>): ModelError {
+  const reason = error.message ?? error.status ?? "unknown error"
+  const transient = [error.status, error.code !== undefined ? String(error.code) : undefined].some(
+    (kind) => kind !== undefined && TRANSIENT_GOOGLE_ERRORS.has(kind),
+  )
+  return new ModelError(
+    transient ? "model_stream_interrupted" : "model_failed",
+    `The model failed: ${reason.slice(0, 300)}`,
+    transient,
+    undefined,
+    reason.slice(0, 300),
+  )
+}
+
+function googleUsageFrom(meta: z.infer<typeof googleUsage> | null | undefined): Usage {
+  return {
+    inputTokens: meta?.promptTokenCount ?? 0,
+    cachedInputTokens: meta?.cachedContentTokenCount ?? 0,
+    outputTokens: (meta?.candidatesTokenCount ?? 0) + (meta?.thoughtsTokenCount ?? 0),
+  }
+}
+
+function googleStep(
+  result: z.infer<typeof googleResponse>,
+  signatures: Map<string, string>,
+): ModelStep {
+  if (result.error) throw googleErrorFromPayload(result.error)
+  const candidate = result.candidates?.[0]
+  let text = ""
+  const toolCalls: ToolCall[] = []
+  for (const part of candidate?.content?.parts ?? []) {
+    if (typeof part.text === "string" && part.thought !== true) text += part.text
+    const call = googleToolCallFromPart(part, signatures)
+    if (call) toolCalls.push(call)
+  }
+  const model = reportedModel(result.modelVersion)
+  return cutOffStep(
+    {
+      ...(model ? { model } : {}),
+      text,
+      toolCalls,
+      usage: googleUsageFrom(result.usageMetadata),
+    },
+    candidate?.finishReason === "MAX_TOKENS",
+  )
+}
+
+async function readGoogleStream(
+  response: Response,
+  signal: AbortSignal,
+  signatures: Map<string, string>,
+  onText: (delta: string) => void,
+  onTool: OnTool = () => undefined,
+): Promise<ModelStep> {
+  let text = ""
+  const toolCalls: ToolCall[] = []
+  const usage: Usage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 }
+  let finished = false
+  let cutOff = false
+  let model: string | undefined
+  try {
+    for await (const raw of sseData(response, signal)) {
+      const payload = Array.isArray(raw) ? raw[0] : raw
+      const parsed = googleResponse.safeParse(payload)
+      if (!parsed.success) continue
+      if (parsed.data.error) throw googleErrorFromPayload(parsed.data.error)
+      model = reportedModel(parsed.data.modelVersion) ?? model
+      if (parsed.data.usageMetadata) {
+        const next = googleUsageFrom(parsed.data.usageMetadata)
+        usage.inputTokens = next.inputTokens
+        usage.cachedInputTokens = next.cachedInputTokens
+        usage.outputTokens = next.outputTokens
+      }
+      if (parsed.data.promptFeedback?.blockReason) finished = true
+      const candidate = parsed.data.candidates?.[0]
+      for (const part of candidate?.content?.parts ?? []) {
+        if (typeof part.text === "string" && part.text && part.thought !== true) {
+          text += part.text
+          onText(part.text)
+        }
+        const call = googleToolCallFromPart(part, signatures)
+        if (call) {
+          toolCalls.push(call)
+          emitGoogleTool(onTool, call)
+        }
+      }
+      if (candidate?.finishReason) finished = true
+      if (candidate?.finishReason === "MAX_TOKENS") cutOff = true
+    }
+  } catch (error) {
+    if (signal.aborted || error instanceof ModelError) throw error
+    throw streamInterrupted()
+  }
+  if (!finished) throw streamInterrupted()
+  return cutOffStep(
+    {
+      ...(model ? { model } : {}),
+      text,
+      toolCalls,
+      usage,
+    },
+    cutOff,
+  )
+}
+
+export function googleModel(options: { baseUrl: string; maxOutputTokens: number; fetch?: Fetch; sleep?: Sleep; headers?: Record<string, string> }): ModelClient {
+  const signatures = new Map<string, string>()
+  const baseUrl = options.baseUrl.replace(/\/+$/, "")
+  return {
+    async complete(request) {
+      const sleep = options.sleep ?? defaultSleep
+      const modelPath = encodeURIComponent(request.model)
+      const declarations = request.tools.map((tool) => {
+        const parameters = sanitizeGoogleSchema(tool.inputSchema)
+        const declaration: JsonObject = { name: tool.name, description: tool.description }
+        if (isJsonObject(parameters.properties) && Object.keys(parameters.properties).length) {
+          declaration.parameters = parameters
+        }
+        return declaration
+      })
+      const call = (stream: boolean) => ({
+        fetch: options.fetch ?? fetch,
+        sleep,
+        url: `${baseUrl}/models/${modelPath}:${stream ? "streamGenerateContent?alt=sse" : "generateContent"}`,
+        headers: { ...options.headers, "x-goog-api-key": request.apiKey, ...sessionHeader(request) },
+        signal: request.signal,
+        stream,
+        body: {
+          ...(request.system ? { systemInstruction: { parts: [{ text: request.system }] } } : {}),
+          contents: toGoogleContents(request.messages, signatures),
+          ...(declarations.length ? { tools: [{ functionDeclarations: declarations }] } : {}),
+          generationConfig: { maxOutputTokens: options.maxOutputTokens },
+        },
+      })
+      if (request.onText) {
+        const onText = request.onText
+        return withStreamRetries(request, sleep, async () =>
+          readGoogleStream(await openResponse(call(true)), request.signal, signatures, onText, request.onTool),
+        )
+      }
+      const parsed = googleResponse.safeParse(await postJson(call(false)))
+      if (!parsed.success) throw new ModelError("model_bad_response", "Unexpected response from the AI gateway.", false)
+      return googleStep(parsed.data, signatures)
+    },
+  }
+}
+
 export type ModelOption = { id: string; name: string }
 
 const modelList = z.object({ data: z.array(z.object({ id: z.string(), name: z.string().optional() }).loose()) }).loose()
 
 export async function fetchGatewayModels(input: {
   baseUrl: string
-  protocol: "anthropic" | "openai" | "openai-responses"
+  protocol: "anthropic" | "openai" | "openai-responses" | "google"
   apiKey: string
   fetch?: Fetch
 }): Promise<ModelOption[]> {
   const response = await (input.fetch ?? fetch)(`${input.baseUrl}/models`, {
-    headers: input.protocol === "anthropic" ? { "x-api-key": input.apiKey } : { authorization: `Bearer ${input.apiKey}` },
+    headers: input.protocol === "anthropic"
+      ? { "x-api-key": input.apiKey }
+      : input.protocol === "google"
+        ? { "x-goog-api-key": input.apiKey }
+        : { authorization: `Bearer ${input.apiKey}` },
     signal: AbortSignal.timeout(10_000),
   })
   if (!response.ok) throw new ModelError(`model_http_${response.status}`, "Could not list Gateway models.", false)

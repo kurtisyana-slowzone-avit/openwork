@@ -195,7 +195,7 @@ test("scoped refresh that omits modelAccess fails closed before another inferenc
   store.close()
 })
 
-for (const protocol of ["anthropic", "openai", "openai-responses"] as const) {
+for (const protocol of ["anthropic", "openai", "openai-responses", "google"] as const) {
   test(`${protocol}: scoped adapter and synthetic probe use only the scoped URL/key/protocol`, async () => {
     const modelAccess = { ...access, protocol }
     const paths: string[] = []
@@ -205,7 +205,13 @@ for (const protocol of ["anthropic", "openai", "openai-responses"] as const) {
       assert.ok(String(url).startsWith(access.baseUrl))
       const headers = new Headers(init?.headers)
       sessions.push(headers.get("x-openwork-headless-session"))
-      assert.equal(protocol === "anthropic" ? headers.get("x-api-key") : headers.get("authorization"), protocol === "anthropic" ? access.apiKey : `Bearer ${access.apiKey}`)
+      if (protocol === "anthropic") assert.equal(headers.get("x-api-key"), access.apiKey)
+      else if (protocol === "google") assert.equal(headers.get("x-goog-api-key"), access.apiKey)
+      else assert.equal(headers.get("authorization"), `Bearer ${access.apiKey}`)
+      if (protocol === "google") {
+        assert.ok(String(url).includes("/models/member-model:generateContent"))
+        return Response.json({ modelVersion: "member-model", candidates: [{ content: { parts: [{ text: "READY" }] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1 } })
+      }
       const body = z.object({ model: z.string() }).parse(JSON.parse(String(init?.body)))
       assert.equal(body.model, "member-model")
       if (protocol === "anthropic") return Response.json({ model: "member-model", content: [{ type: "text", text: "READY" }], usage: { input_tokens: 1, output_tokens: 1 } })

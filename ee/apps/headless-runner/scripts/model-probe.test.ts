@@ -4,9 +4,9 @@ import { MODEL_PROBE_OUTPUT_TOKENS, sanitizeModelError } from "../src/model-prob
 import { ModelError } from "../src/model.js"
 import { modelProbeFixture, type ProbeFixtureMode, type ProbeFixtureProtocol } from "./model-probe-fixture.js"
 
-const protocols: ProbeFixtureProtocol[] = ["openai", "anthropic", "openai-responses"]
-const outputCap: Record<ProbeFixtureProtocol, string> = { openai: "max_completion_tokens", anthropic: "max_tokens", "openai-responses": "max_output_tokens" }
-const completionPath: Record<ProbeFixtureProtocol, string> = { openai: "/chat/completions", anthropic: "/messages", "openai-responses": "/responses" }
+const protocols: ProbeFixtureProtocol[] = ["openai", "anthropic", "openai-responses", "google"]
+const outputCap: Record<ProbeFixtureProtocol, string> = { openai: "max_completion_tokens", anthropic: "max_tokens", "openai-responses": "max_output_tokens", google: "maxOutputTokens" }
+const completionPath: Record<ProbeFixtureProtocol, string> = { openai: "/chat/completions", anthropic: "/messages", "openai-responses": "/responses", google: "/models/gateway%2Fluna:generateContent" }
 
 test("probe errors retain a closed vocabulary even when a provider supplies an arbitrary private slug", () => {
   for (const error of [new ModelError("private-provider-slug", "private provider text", false), new Error("private provider text"), { type: "private-provider-slug" }, null]) {
@@ -43,8 +43,12 @@ for (const protocol of protocols) {
       assert.equal(wire[0]?.authorized, true)
       assert.equal(wire[0]?.path, completionPath[protocol])
       const body = record(wire[0]?.body)
-      assert.equal(body.model, "gateway/luna", "the requested alias wins over the runner's unrelated configured default")
-      assert.equal(body[outputCap[protocol]], MODEL_PROBE_OUTPUT_TOKENS)
+      if (protocol === "google") {
+        assert.equal(record(body.generationConfig)[outputCap[protocol]], MODEL_PROBE_OUTPUT_TOKENS)
+      } else {
+        assert.equal(body.model, "gateway/luna", "the requested alias wins over the runner's unrelated configured default")
+        assert.equal(body[outputCap[protocol]], MODEL_PROBE_OUTPUT_TOKENS)
+      }
       assert.equal(body.tools, undefined)
       if (protocol === "openai-responses") {
         assert.equal(body.store, false)

@@ -1,4 +1,4 @@
-import { WORKBOT_DEFAULT_MODEL_ID, isWorkbotManagedLuna, type WorkbotModelTest } from "@openwork/types/den/workbot-settings"
+import { WORKBOT_DEFAULT_MODEL_ID, isWorkbotManagedModel, type WorkbotModelTest } from "@openwork/types/den/workbot-settings"
 import { createHeadlessRunnerClient, defaultHeadlessRunnerDeps } from "../headless-runner/client.js"
 import { workbotModelCatalog, readOrganizationDefaultModel } from "./model.js"
 import { cloudAgentGatewayAccess } from "./gateway-model.js"
@@ -13,7 +13,7 @@ export async function testOrganizationWorkbotModel(organizationId: string, userI
   if (catalog?.verified !== true || !catalog.models.some((model) => model.id === requestedModel)) return failed("model_unavailable")
   const deps = defaultHeadlessRunnerDeps()
   if (!deps) return failed("runner_unavailable")
-  const modelAccess = await (isWorkbotManagedLuna(requestedModel) ? workbotManagedLunaAccess : cloudAgentGatewayAccess)(actor, requestedModel).catch(() => null)
+  const modelAccess = await (isWorkbotManagedModel(requestedModel) ? workbotManagedLunaAccess : cloudAgentGatewayAccess)(actor, requestedModel).catch(() => null)
   if (modelAccess === null) return failed("model_unavailable")
   return await createHeadlessRunnerClient(deps).testModel(requestedModel, modelAccess).catch(() => null) ?? failed("runner_unavailable")
 }

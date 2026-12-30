@@ -5,15 +5,18 @@ import { and, eq, isNotNull, isNull } from "@openwork-ee/den-db/drizzle"
 import { InferenceOrgUpstreamProviderKeyTable, MemberTable, OrganizationTable } from "@openwork-ee/den-db/schema"
 import { normalizeDenTypeId } from "@openwork-ee/utils/typeid"
 import { freeInferenceOrganizationAllowed, INFERENCE_FREE_MODEL_ID, INFERENCE_MODEL_ALIASES } from "@openwork/types/den/inference"
-import { isWorkbotManagedLuna, WORKBOT_FREE_LUNA_ID, WORKBOT_PAID_LUNA_ID } from "@openwork/types/den/workbot-settings"
+import { isEnabledWorkbotInferenceModelAlias, isWorkbotManagedModel, isWorkbotPaidModel, WORKBOT_FREE_LUNA_ID, WORKBOT_PAID_LUNA_ID, workbotPaidModelAlias, workbotPaidModelOptions } from "@openwork/types/den/workbot-settings"
+export { workbotPaidModelOptions }
 import type { HeadlessModelAccess } from "@openwork-ee/headless-protocol"
 import { db } from "../db.js"
 import { env } from "../env.js"
 import { ensureMemberInferenceKey, getMemberInferenceAccess, issueMemberFreeInferenceCredential, organizationAllowsManagedModels, readInferenceMetadata } from "../inference.js"
 import { CloudAgentGatewayAccessError, type CloudAgentGatewayActor } from "./gateway-model.js"
 
+const isEnabledInferenceModelAlias = isEnabledWorkbotInferenceModelAlias
+
 export function workbotUsesManagedDefault(chosen: string | null): boolean {
-  return chosen === null || isWorkbotManagedLuna(chosen)
+  return chosen === null || isWorkbotManagedModel(chosen)
 }
 
 type ManagedLunaState = Awaited<ReturnType<typeof workbotManagedLunaState>>
@@ -24,6 +27,12 @@ export function workbotManagedLunaRoutable(state: ManagedLunaState): boolean {
 
 export async function workbotIncludedDefaultModel(actor: CloudAgentGatewayActor, chosen: string | null): Promise<string | null> {
   if (chosen === WORKBOT_PAID_LUNA_ID) return chosen
+  if (isWorkbotPaidModel(chosen)) {
+    const alias = workbotPaidModelAlias(chosen)
+    if (!alias || !isEnabledInferenceModelAlias(alias)) return null
+    const state = await workbotManagedLunaState(actor).catch(() => null)
+    return state && state.paid && state.allowed ? chosen : null
+  }
   const state = await workbotManagedLunaState(actor).catch(() => null)
   if (!state) return WORKBOT_FREE_LUNA_ID
   return workbotManagedLunaRoutable(state) ? state.model : null
@@ -32,10 +41,12 @@ export async function workbotIncludedDefaultModel(actor: CloudAgentGatewayActor,
 export async function workbotOrganizationManagedDefaultRoutable(organizationId: string, chosen: string | null): Promise<boolean> {
   if (!workbotUsesManagedDefault(chosen)) return false
   if (chosen === WORKBOT_PAID_LUNA_ID) return true
+  const paidAlias = workbotPaidModelAlias(chosen)
   const orgId = normalizeDenTypeId("organization", organizationId)
   if (!await organizationAllowsManagedModels(orgId)) return false
   const [organization] = await db.select({ metadata: OrganizationTable.metadata }).from(OrganizationTable).where(eq(OrganizationTable.id, orgId)).limit(1)
   if (!organization) return false
+  if (paidAlias !== null) return isEnabledInferenceModelAlias(paidAlias) && Boolean(readInferenceMetadata(organization.metadata))
   if (readInferenceMetadata(organization.metadata)) return true
   return env.inferenceFree.enabled && freeInferenceOrganizationAllowed(organization.metadata)
 }
@@ -60,10 +71,12 @@ export async function workbotManagedLunaState(actor: CloudAgentGatewayActor) {
 export async function workbotManagedLunaAccess(actor: CloudAgentGatewayActor, model: string): Promise<HeadlessModelAccess> {
   await assertFundedUserAllowed(actor.userId)
   const state = await workbotManagedLunaState(actor)
-  if (model === WORKBOT_PAID_LUNA_ID) {
+  const paidAlias = workbotPaidModelAlias(model)
+  if (paidAlias !== null) {
+    if (!isEnabledInferenceModelAlias(paidAlias)) throw new CloudAgentGatewayAccessError("model_access_unavailable")
     if (!state.paidReady) throw new CloudAgentGatewayAccessError("managed_models_setup_required")
     const apiKey = await ensureMemberInferenceKey(state.input)
-    return { baseUrl: `${env.modelsPublicBaseUrl.replace(/\/+$/, "")}/api/v1`, apiKey, protocol: "openai", model: INFERENCE_FREE_MODEL_ID }
+    return { baseUrl: `${env.modelsPublicBaseUrl.replace(/\/+$/, "")}/api/v1`, apiKey, protocol: "openai", model: paidAlias }
   }
   if (model !== WORKBOT_FREE_LUNA_ID || !state.allowed || !["free", "exhausted"].includes(state.free.kind)) throw new CloudAgentGatewayAccessError("model_access_unavailable")
   const issued = await issueMemberFreeInferenceCredential(state.input)
@@ -74,3 +87,5 @@ export async function workbotManagedLunaAccess(actor: CloudAgentGatewayActor, mo
   return { baseUrl: issued.credential.baseURL, apiKey: issued.credential.apiKey, protocol: "openai-responses", model: INFERENCE_FREE_MODEL_ID,
     ...(grant ? { headers: { [WORKBOT_FREE_GRANT_HEADER]: grant } } : {}) }
 }
+
+export const workbotManagedModelAccess = workbotManagedLunaAccess

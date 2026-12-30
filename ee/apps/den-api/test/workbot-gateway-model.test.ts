@@ -2,7 +2,22 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { createGatewayModelAlias } from "@openwork-ee/gateway-catalog"
 import { createDenTypeId } from "@openwork-ee/utils/typeid"
-import { CloudAgentGatewayAccessError, createCloudAgentGatewayModelService, type CloudAgentGatewaySummary } from "../src/workbot/gateway-model.js"
+import { INFERENCE_MODEL_ALIASES } from "@openwork/types/den/inference"
+import {
+  isWorkbotManagedModel,
+  isWorkbotPaidModel,
+  WORKBOT_FREE_LUNA_ID,
+  WORKBOT_PAID_LUNA_ID,
+  workbotPaidModelAlias,
+  workbotPaidModelId,
+  workbotPaidModelOptions,
+} from "@openwork/types/den/workbot-settings"
+import {
+  CloudAgentGatewayAccessError,
+  cloudAgentGatewayProtocol,
+  createCloudAgentGatewayModelService,
+  type CloudAgentGatewaySummary,
+} from "../src/workbot/gateway-model.js"
 
 const actor = { organizationId: "fixture-organization", userId: "fixture-user" }
 const group = createDenTypeId("gatewayModelGroup")
@@ -63,4 +78,61 @@ test("never substitutes a different group, model, provider or ambiguous team key
 test("exact selection wins when a member has several team keys", async () => {
   const { service } = fixture(aliases)
   assert.equal((await service.access(actor, aliases[0])).model, undefined)
+})
+
+test("Google Gemini and Vertex AI Gateway providers resolve with the google protocol", async () => {
+  assert.equal(cloudAgentGatewayProtocol({ npm: "@ai-sdk/google" }), "google")
+  assert.equal(cloudAgentGatewayProtocol({ npm: "@ai-sdk/google-vertex" }), "google")
+  for (const [providerId, npm] of [
+    ["google", "@ai-sdk/google"],
+    ["google-vertex", "@ai-sdk/google-vertex"],
+  ] as const) {
+    const gatewaySummary: CloudAgentGatewaySummary = {
+      id: createDenTypeId("gatewayProvider"),
+      providerId,
+      status: "active",
+      providerConfig: { npm },
+      models: [{
+        id: aliases[0],
+        name: "Gemini 2.5 Flash",
+        config: {},
+        upstreamModelId: "gemini-2.5-flash",
+        modelGroupId: group,
+        modelGroupName: "Gemini",
+        credentialSetId: sets[0],
+        credentialSetName: "Org key",
+      }],
+    }
+    const service = createCloudAgentGatewayModelService({
+      snapshot: async () => ({ memberId: "fixture-member", gatewayBaseUrl: "https://gateway.example.com", summaries: [gatewaySummary] }),
+      memberKey: async () => "fixture-member-gateway-key",
+    })
+    const catalog = await service.catalog(actor)
+    assert.deepEqual(catalog.models, [{ id: aliases[0], name: "Gemini 2.5 Flash", provider: providerId }])
+    const access = await service.access(actor, aliases[0])
+    assert.equal(access.protocol, "google")
+    assert.equal(access.apiKey, "fixture-member-gateway-key")
+  }
+})
+
+test("paid OpenWork Models exposes all enabled inference aliases with GPT-6 Luna first", () => {
+  const expectedEnabled = Object.entries(INFERENCE_MODEL_ALIASES).filter(([, model]) => model.enabled)
+  const options = workbotPaidModelOptions()
+  assert.equal(options.length, expectedEnabled.length)
+  assert.equal(options[0]?.id, WORKBOT_PAID_LUNA_ID)
+  assert.equal(options[0]?.provider, "openwork")
+  for (const [alias, model] of expectedEnabled) {
+    const id = workbotPaidModelId(alias)
+    assert.equal(workbotPaidModelAlias(id), alias)
+    assert.equal(isWorkbotPaidModel(id), true)
+    assert.equal(isWorkbotManagedModel(id), true)
+    assert.ok(options.some((option) => option.id === id && option.name === model.displayName && option.provider === "openwork"))
+  }
+  assert.ok(options.some((option) => option.id === "openwork/openai/gpt-6.1-terra"))
+  assert.ok(options.some((option) => option.id === "openwork/moonshotai/kimi-k3.1-pro"))
+  assert.ok(options.some((option) => option.id === "openwork/deepseek/deepseek-v4.1-flash"))
+  assert.equal(isWorkbotPaidModel(WORKBOT_FREE_LUNA_ID), false)
+  assert.equal(isWorkbotManagedModel(WORKBOT_FREE_LUNA_ID), true)
+  assert.equal(workbotPaidModelAlias("openwork/"), null)
+  assert.equal(isWorkbotPaidModel("openwork/"), false)
 })

@@ -34,7 +34,11 @@ export async function modelProbeFixture(options: {
   const acceptedKeys = new Set([modelKey])
   const provider = await listen(async (request, response) => {
     let raw = ""; for await (const chunk of request) raw += chunk
-    const presented = options.protocol === "anthropic" ? request.headers["x-api-key"] : request.headers.authorization?.match(/^Bearer (.+)$/)?.[1]
+    const presented = options.protocol === "anthropic"
+      ? request.headers["x-api-key"]
+      : options.protocol === "google"
+        ? request.headers["x-goog-api-key"]
+        : request.headers.authorization?.match(/^Bearer (.+)$/)?.[1]
     const authorized = typeof presented === "string" && (acceptedKeys.has(presented) || options.acceptKey?.(presented) === true)
     response.setHeader("content-type", "application/json")
     if (request.url === `${options.basePath ?? ""}/models`) {
@@ -58,8 +62,14 @@ export async function modelProbeFixture(options: {
     if (mode === "payment_required") { response.writeHead(402).end(JSON.stringify({ error: "fixture-private-billing-detail" })); return }
     if (mode === "unavailable") { response.writeHead(503).end(JSON.stringify({ error: "fixture-private-provider-detail" })); return }
     if (mode === "timeout") return
-    const protocol = request.url?.endsWith("/chat/completions") ? "openai" : options.protocol;
+    const googleMatch = request.url?.match(/\/models\/([^/?:]+):(generateContent|streamGenerateContent)(?:\?.*)?$/)
+    const protocol = request.url?.endsWith("/chat/completions") ? "openai" : googleMatch ? "google" : options.protocol;
     const text = mode === "empty" ? "" : options.answer ?? "READY. fixture-answer-must-stay-private"
+    if (protocol === "google" && googleMatch?.[2] === "streamGenerateContent") {
+      response.setHeader("content-type", "text/event-stream")
+      response.end(JSON.stringify({ modelVersion: reportedModel, candidates: [{ content: { parts: [{ text }] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1 } }).replace(/^/, "data: ") + "\n\n")
+      return
+    }
     if (protocol === "openai" && typeof body === "object" && body !== null && "stream" in body && body.stream === true) {
       response.setHeader("content-type", "text/event-stream")
       response.end([{ model: reportedModel, choices: [{ delta: { content: text }, finish_reason: null }] },
@@ -75,9 +85,11 @@ export async function modelProbeFixture(options: {
     }
     response.end(JSON.stringify(protocol === "anthropic"
       ? { model: reportedModel, content: [{ type: "text", text }], usage: { input_tokens: 1, output_tokens: 1 } }
-      : protocol === "openai-responses"
-        ? { model: reportedModel, status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text }] }], usage: { input_tokens: 1, output_tokens: 1 } }
-        : { model: reportedModel, choices: [{ message: { role: "assistant", content: text } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }))
+      : protocol === "google"
+        ? { modelVersion: reportedModel, candidates: [{ content: { parts: [{ text }] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1 } }
+        : protocol === "openai-responses"
+          ? { model: reportedModel, status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text }] }], usage: { input_tokens: 1, output_tokens: 1 } }
+          : { model: reportedModel, choices: [{ message: { role: "assistant", content: text } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }))
   }, options.providerPort)
   const sql = nodeSqlite(":memory:")
   try {

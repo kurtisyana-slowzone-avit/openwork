@@ -27,6 +27,8 @@ export function cloudAgentGatewayProtocol(config: Record<string, unknown>): Clou
   switch (readProviderConfigNpm(config)) {
     case "@ai-sdk/anthropic": return "anthropic"
     case "@ai-sdk/openai": return "openai-responses"
+    case "@ai-sdk/google":
+    case "@ai-sdk/google-vertex": return "google"
     case "@ai-sdk/openai-compatible":
     case "@openrouter/ai-sdk-provider":
     case "@ai-sdk/amazon-bedrock/mantle": return "openai"

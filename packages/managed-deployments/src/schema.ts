@@ -60,7 +60,7 @@ export const awsAssistantsSchema = z.object({
   headlessRunnerEnabled: z.boolean().default(false),
   workbotEnabled: z.boolean().default(false),
   slackAssistantEnabled: z.boolean().default(false),
-  modelProtocol: z.enum(["anthropic", "openai", "openai-responses"]).optional(),
+  modelProtocol: z.enum(["anthropic", "openai", "openai-responses", "google"]).optional(),
   modelBaseUrl: modelBaseUrlSchema.optional(),
   model: z.string().trim().min(1).max(200).regex(/^[^\s\x00-\x1f\x7f]+$/, "Enter a model ID without spaces or control characters.").optional(),
   modelSecretArn: customerSecretArnSchema.optional(),

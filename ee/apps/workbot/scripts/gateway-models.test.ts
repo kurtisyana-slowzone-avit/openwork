@@ -97,7 +97,7 @@ test("Den run tokens preserve typed model access and only forward selected model
     const den = createDen({ apiUrl: server.url, publicUrl: "http://localhost:3090" })
     assert.deepEqual(await den.runToken("access", { model: "exact-alias" }), { token: "mcp-token" })
     assert.deepEqual(bodies[0], {})
-    for (const protocol of ["anthropic", "openai", "openai-responses"]) {
+    for (const protocol of ["anthropic", "openai", "openai-responses", "google"]) {
       const access = { ...modelAccess, protocol }
       payload = { token: "mcp-token", resumeGrant: "resume-grant", modelAccess: access, ignoredSecret: "drop-me" }
       assert.deepEqual(await den.runToken("access", { gatewayModels: true, model: "exact-alias", sessionId: "session_test", messageId: "message_test", readOnly: true }), { token: "mcp-token", resumeGrant: "resume-grant", modelAccess: access })

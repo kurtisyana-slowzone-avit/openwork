@@ -5,7 +5,7 @@ import { readWorkbotModel, WORKBOT_DEFAULT_MODEL_ID } from "@openwork/types/den/
 import { db } from "../db.js"
 import { cloudAgentGatewayCatalog } from "./gateway-model.js"
 import { createHeadlessRunnerClient, defaultHeadlessRunnerDeps, type HeadlessModelCatalog } from "../headless-runner/client.js"
-import { workbotManagedLunaRoutable, workbotManagedLunaState } from "./managed-luna.js"
+import { workbotManagedLunaRoutable, workbotManagedLunaState, workbotPaidModelOptions } from "./managed-luna.js"
 import { resolveMemberWorkbotSettings } from "./team-settings.js"
 
 export type OrganizationModelPolicy = {
@@ -56,8 +56,13 @@ export async function workbotModelCatalog(actor: CloudModelActor): Promise<Headl
   ])
   const ready = state.paid ? state.paidReady : workbotManagedLunaRoutable(state)
   if (!workbotManagedLunaRoutable(state)) return catalog
+  const managedModels = !ready
+    ? []
+    : state.paid
+      ? workbotPaidModelOptions()
+      : [{ id: state.model, name: "Auto", provider: "openwork-free" }]
   return { defaultModel: state.model, verified: true, models: [
-    ...(ready ? [{ id: state.model, name: state.paid ? "OpenWork: GPT-6 Luna" : "Auto", provider: state.paid ? "openwork" : "openwork-free" }] : []),
+    ...managedModels,
     ...(catalog?.models ?? []),
   ] }
 }

@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { INFERENCE_FREE_MODEL_ID, INFERENCE_MODEL_ALIASES, type InferenceModelAlias } from "@openwork/types/den/inference"
 
 /**
  * Organization settings for Workbot (Den › Manage › Workbot), available while the `workbot` feature is on.
@@ -13,9 +14,37 @@ export const WORKBOT_DEFAULT_MODEL_ID = "openai/gpt-6-luna"
 export const WORKBOT_DEFAULT_MODEL_NAME = "GPT-6 Luna"
 /** Distinct selections preserve free/paid charging when an accepted turn is retried. */
 export const WORKBOT_FREE_LUNA_ID = "openwork-free/openai/gpt-6-luna"
+export const WORKBOT_PAID_MODEL_PREFIX = "openwork/"
 export const WORKBOT_PAID_LUNA_ID = "openwork/openai/gpt-6-luna"
+export function workbotPaidModelId(alias: string): string {
+  return `${WORKBOT_PAID_MODEL_PREFIX}${alias}`
+}
+export function workbotPaidModelAlias(model: string | null | undefined): string | null {
+  return typeof model === "string" && model.startsWith(WORKBOT_PAID_MODEL_PREFIX) && model.length > WORKBOT_PAID_MODEL_PREFIX.length
+    ? model.slice(WORKBOT_PAID_MODEL_PREFIX.length)
+    : null
+}
+export function isWorkbotPaidModel(model: string | null | undefined): boolean {
+  return workbotPaidModelAlias(model) !== null
+}
 export function isWorkbotManagedLuna(model: string | null | undefined): boolean {
   return model === WORKBOT_FREE_LUNA_ID || model === WORKBOT_PAID_LUNA_ID
+}
+export function isWorkbotManagedModel(model: string | null | undefined): boolean {
+  return model === WORKBOT_FREE_LUNA_ID || isWorkbotPaidModel(model)
+}
+export function isEnabledWorkbotInferenceModelAlias(alias: string): alias is InferenceModelAlias {
+  return Object.hasOwn(INFERENCE_MODEL_ALIASES, alias) && INFERENCE_MODEL_ALIASES[alias as InferenceModelAlias].enabled
+}
+export function workbotPaidModelOptions(): WorkbotModelOption[] {
+  return Object.entries(INFERENCE_MODEL_ALIASES)
+    .filter(([, model]) => model.enabled)
+    .map(([alias, model]) => ({ id: workbotPaidModelId(alias), name: model.displayName, provider: "openwork" }))
+    .sort((left, right) => {
+      if (left.id === workbotPaidModelId(INFERENCE_FREE_MODEL_ID)) return -1
+      if (right.id === workbotPaidModelId(INFERENCE_FREE_MODEL_ID)) return 1
+      return left.name.localeCompare(right.name)
+    })
 }
 
 export const workbotAccessReasonSchema = z.enum([
