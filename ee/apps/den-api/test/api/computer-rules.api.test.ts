@@ -4,23 +4,25 @@ import { and, eq } from "@openwork-ee/den-db/drizzle"
 import { ComputerCommandTable, OrganizationTable, RemoteDeviceEventTable, RemoteDeviceTable } from "@openwork-ee/den-db/schema"
 import { workbotSessionId } from "@openwork-ee/headless-protocol/workbot-routing"
 import { createDenTypeId, normalizeDenTypeId } from "@openwork-ee/utils/typeid"
-import { computerInventoryDetailResponseSchema, computerSourceAccessSchema, organizationComputerRulesResponseSchema } from "@openwork/types/den/computer-inventory"
+import { computerInventoryDetailResponseSchema, computerSourceAccessSchema, organizationComputerRulesResponseSchema, readOrganizationComputerRules } from "@openwork/types/den/computer-inventory"
 import { COMPUTER_OWNER_WHOLE_VM_SOURCE_KEY, COMPUTER_SHELL_RUNNER_CAPABILITY, computerAuthorizeResponseSchema, type ComputerAction } from "@openwork/types/den/computers"
 import { COMPUTER_ACTIVITY_EVENT_TYPES, organizationComputerDetailResponseSchema, organizationComputerListResponseSchema, remoteDeviceDetailResponseSchema, remoteDeviceEventSchema, remoteDeviceResponseSchema } from "@openwork/types/den/remote-devices"
 import { z } from "zod"
 import { bootDen, field, summary, text, type Call } from "./harness.js"
 
-const den = await bootDen()
+const den = await bootDen({ env: { DEN_DEPLOYMENT: "cloud" } })
 after(() => den.close())
+const { env } = await import("../../src/env.js")
 const { db } = await import("../../src/db.js")
+const { loadComputerPolicy } = await import("../../src/computers/policy.js")
 const { enqueueComputerCommand } = await import("../../src/computers/store.js")
+const { terminalAllowed } = await import("../../src/computers/terminal-policy.js")
 const { orgId, owner } = await den.createOrg(await den.signUp("Priya Nair"), "Northwind Labs")
 const maya = await den.newMember(owner, orgId, "Maya Okafor")
 const off = await den.createOrg(owner, "Clearwater Labs")
 const asOwner = den.as(owner, orgId)
 const asMaya = den.as(maya, orgId)
 const asOff = den.as(off.owner, off.orgId)
-assert.equal((await den.setFeature(orgId, "computers", true)).status, 200)
 const identity = { organizationId: normalizeDenTypeId("organization", orgId), memberId: normalizeDenTypeId("member", maya.memberId) }
 const settingsPath = "/v1/org/computer-rules"
 const accessPath = (id: string) => `/v1/computers/${id}/access`
@@ -109,8 +111,21 @@ test("the independent computer rule inherits until chosen, never changes session
   assert.deepEqual(parsedRule(await asOwner("PATCH", settingsPath, { runCode: true })), shownRule("off", true, true))
   assert.equal((await authorize(cloud)).outcome, "allow")
   assert.equal((await detail(desktop.id)).sessions.sendTasks, false)
-  assert.equal((await asOff("GET", settingsPath)).status, 404)
-  assert.equal((await asOff("PATCH", settingsPath, { runCode: false })).status, 404)
+})
+
+test("Self-hosted opt-out disables computer rules and source changes", async (t) => {
+  const { deployment } = env.features
+  t.after(() => { env.features.deployment = deployment })
+  env.features.deployment = "self_hosted"
+  successful(await den.setFeature(off.orgId, "computers", false))
+  const device = await asOff("POST", "/v1/remote-devices", { provider: "daytona", platform: "linux", label: "Build computer", externalId: "self-hosted-build-computer" })
+  const { id } = remoteDeviceResponseSchema.parse(successful(device, 201)).device
+  const ownPath = sourcesPath(id, COMPUTER_OWNER_WHOLE_VM_SOURCE_KEY)
+  const adminPath = sourcesPath(id, COMPUTER_OWNER_WHOLE_VM_SOURCE_KEY, true)
+  for (const call of [await asOff("GET", settingsPath), await asOff("PATCH", settingsPath, { runCode: false }), await asOff("DELETE", ownPath), await asOff("DELETE", adminPath), await asOff("POST", `${ownPath}/restore`)]) {
+    assert.equal(call.status, 404, summary(call))
+    assert.deepEqual(call.body, { error: "feature_disabled", feature: "computers" })
+  }
 })
 
 test("native activity coalesces concurrent and repeated work in the same folder, and omits refused commands and file names", async () => {
@@ -178,9 +193,6 @@ test("only the owner can restore a source, and explicit whole-computer consent a
   assert.equal((await asMaya("DELETE", adminPath)).status, 403)
   assert.equal((await asMaya("DELETE", sourcesPath(cloud, "not-a-source"))).status, 400)
   assert.equal((await asMaya("DELETE", sourcesPath(cloud, "workbot"))).status, 404)
-  assert.equal((await asOff("DELETE", ownPath)).status, 404)
-  assert.equal((await asOff("DELETE", adminPath)).status, 404)
-  assert.equal((await asOff("POST", `${ownPath}/restore`)).status, 404)
   const revoked = parsedSource(await asOwner("DELETE", adminPath))
   assert.equal(revoked.revokedBy, owner.name)
   assert.ok(revoked.revokedAt)
@@ -239,4 +251,45 @@ test("a revoked Workbot grant survives runner reports, refuses an already queued
   assert.equal(rows.length, 1)
   assert.doesNotMatch(JSON.stringify(rows), /private command text/)
   assert.equal((await asMaya("DELETE", sourcesPath(desktop.id, createDenTypeId("remoteDevice")))).status, 404)
+})
+
+test("self-hosted native terminals require flagged admin opt-in and preserve the agent sandbox", async (t) => {
+  const { deployment } = env.features
+  env.features.deployment = "self_hosted"
+  t.after(() => { env.features.deployment = deployment })
+  const before = parsedRule(await asOwner("PATCH", settingsPath, { runCode: true }))
+  assert.equal(before.rules.nativeTerminals, undefined)
+  assert.equal(await terminalAllowed(orgId), false)
+  assert.equal(readOrganizationComputerRules({ computers: { nativeTerminals: "true" } }).rules.nativeTerminals, undefined)
+
+  for (const nativeTerminals of [true, false]) {
+    const disabled = await asOwner("PATCH", settingsPath, { nativeTerminals })
+    assert.equal(disabled.status, 404, summary(disabled))
+    assert.equal(field(disabled.body, "feature"), "computerTerminals")
+  }
+
+  successful(await den.setFeature(orgId, "computerTerminals", true))
+  assert.equal((await asMaya("PATCH", settingsPath, { nativeTerminals: true })).status, 403)
+  assert.equal((await asOwner("PATCH", settingsPath, { nativeTerminals: "true" })).status, 400)
+  const sandboxOff = await asOwner("PATCH", settingsPath, { nativeTerminals: true, requireSandboxOnPersonal: false })
+  assert.equal(sandboxOff.status, 409, summary(sandboxOff))
+  assert.equal(field(sandboxOff.body, "error"), "sandbox_required")
+  assert.equal(await terminalAllowed(orgId), false)
+
+  const enabled = parsedRule(await asOwner("PATCH", settingsPath, { nativeTerminals: true }))
+  assert.deepEqual(enabled, { ...before, rules: { ...before.rules, nativeTerminals: true } })
+  assert.deepEqual(parsedRule(await asMaya("GET", settingsPath)), enabled)
+  assert.equal(await terminalAllowed(orgId), true)
+  assert.equal(await terminalAllowed(off.orgId), false)
+  assert.equal(await terminalAllowed(createDenTypeId("organization")), false)
+  assert.equal((await loadComputerPolicy(identity.organizationId, desktop.id)).organization.requireSandboxOnPersonal, true)
+
+  const codeOff = parsedRule(await asOwner("PATCH", settingsPath, { runCode: false }))
+  assert.equal(codeOff.rules.nativeTerminals, true)
+  assert.equal(await terminalAllowed(orgId), false)
+  assert.deepEqual(parsedRule(await asOwner("PATCH", settingsPath, { runCode: true })), enabled)
+  assert.equal(await terminalAllowed(orgId), true)
+
+  assert.deepEqual(parsedRule(await asOwner("PATCH", settingsPath, { nativeTerminals: false })), before)
+  assert.equal(await terminalAllowed(orgId), false)
 })

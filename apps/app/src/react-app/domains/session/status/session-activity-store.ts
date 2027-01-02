@@ -3,6 +3,7 @@ import { create } from "zustand";
 import { isToolUIPart, type UIMessage } from "ai";
 import { isTaskToolPart, taskChildSessionId } from "../../../../lib/build-in-tools";
 import { transcriptProgress } from "./session-progress";
+import type { SubagentOutcome } from "@/app/lib/subagent-notices";
 
 import { t } from "../../../../i18n";
 
@@ -35,11 +36,13 @@ type SessionActivityRecord = {
   errorActive: boolean;
   errorMessage: string | null;
   compacting: boolean;
+  compactionOutcome?: "completed" | "failed";
   waitingPermissionIds: string[];
   waitingQuestionIds: string[];
   waits: WaitInterval[];
   messageRoles: Record<string, SessionMessageRole>;
   childSessionIds: string[];
+  delegationOutcome?: SubagentOutcome;
   updatedAt: number;
 };
 
@@ -67,6 +70,8 @@ type SessionActivityStore = {
     options?: { snapshotStartedAt?: number },
   ) => void;
   setRunStatus: (workspaceId: string, sessionId: string, status: unknown) => void;
+  linkChild: (workspaceId: string, parentId: string, childId: string) => void;
+  setDelegationOutcome: (workspaceId: string, childId: string, outcome: SubagentOutcome) => void;
   observeTranscript: (
     workspaceId: string,
     sessionId: string,
@@ -80,7 +85,7 @@ type SessionActivityStore = {
   replaceWaitingRequests: (workspaceId: string, sessionId: string, kind: "permission" | "question", requestIds: string[]) => void;
   setError: (workspaceId: string, sessionId: string, message?: string) => void;
   clearError: (workspaceId: string, sessionId: string) => void;
-  setCompacting: (workspaceId: string, sessionId: string, compacting: boolean) => void;
+  setCompacting: (workspaceId: string, sessionId: string, compacting: boolean, outcome?: SessionActivityRecord["compactionOutcome"]) => void;
   removeSession: (workspaceId: string, sessionId: string) => void;
 };
 
@@ -206,10 +211,12 @@ function sameActivityRecord(
     && current.errorActive === next.errorActive
     && current.errorMessage === next.errorMessage
     && current.compacting === next.compacting
+    && current.compactionOutcome === next.compactionOutcome
     && sameStrings(current.waitingPermissionIds, next.waitingPermissionIds)
     && sameStrings(current.waitingQuestionIds, next.waitingQuestionIds)
     && current.waits === next.waits
     && sameMessageRoles(current.messageRoles, next.messageRoles)
+    && current.delegationOutcome === next.delegationOutcome
     && sameStrings(current.childSessionIds, next.childSessionIds);
 }
 
@@ -343,7 +350,6 @@ export const useSessionActivityStore = create<SessionActivityStore>((set, get) =
             errorMessage: runActive ? null : record.errorMessage,
             compacting: runActive ? record.compacting : false,
             waitingPermissionIds: runActive ? record.waitingPermissionIds : [],
-            waitingQuestionIds: runActive ? record.waitingQuestionIds : [],
           };
         });
       }
@@ -376,7 +382,6 @@ export const useSessionActivityStore = create<SessionActivityStore>((set, get) =
         errorMessage: runActive ? null : record.errorMessage,
         compacting: runActive ? record.compacting : false,
         waitingPermissionIds: runActive ? record.waitingPermissionIds : [],
-        waitingQuestionIds: runActive ? record.waitingQuestionIds : [],
       });
     }));
   },
@@ -399,9 +404,16 @@ export const useSessionActivityStore = create<SessionActivityStore>((set, get) =
         errorMessage: runActive ? null : record.errorMessage,
         compacting: runActive ? record.compacting : false,
         waitingPermissionIds: runActive ? record.waitingPermissionIds : [],
-        waitingQuestionIds: runActive ? record.waitingQuestionIds : [],
       };
     }));
+  },
+  linkChild: (workspaceId, parentId, childId) => {
+    if (childId === parentId) return;
+    set(state => updateRecord(state, workspaceId, parentId, record => record.childSessionIds.includes(childId)
+      ? record : { ...record, childSessionIds: [...record.childSessionIds, childId] }));
+  },
+  setDelegationOutcome: (workspaceId, sessionId, outcome) => {
+    set(state => updateRecord(state, workspaceId, sessionId, record => ({ ...record, delegationOutcome: outcome })));
   },
   observeTranscript: (workspaceId, sessionId, messages, snapshot = false, options = {}) => {
     set((state) => updateRecord(state, workspaceId, sessionId, (record) => {
@@ -502,10 +514,12 @@ export const useSessionActivityStore = create<SessionActivityStore>((set, get) =
     const session = sessionId.trim();
     if (!workspace || !session) return;
     const ids = Array.from(new Set(requestIds.map((requestId) => requestId.trim()).filter(Boolean)));
-    set((state) => updateRecord(state, workspace, session, (record) => ({
-      ...record,
-      [kind === "permission" ? "waitingPermissionIds" : "waitingQuestionIds"]: ids,
-    })));
+    set((state) => ids.length === 0 && !state.recordsByWorkspaceId[workspace]?.[session]
+      ? state
+      : updateRecord(state, workspace, session, (record) => ({
+        ...record,
+        [kind === "permission" ? "waitingPermissionIds" : "waitingQuestionIds"]: ids,
+      })));
   },
   setError: (workspaceId, sessionId, message) => {
     const workspace = workspaceId.trim();
@@ -533,13 +547,14 @@ export const useSessionActivityStore = create<SessionActivityStore>((set, get) =
       errorMessage: null,
     })));
   },
-  setCompacting: (workspaceId, sessionId, compacting) => {
+  setCompacting: (workspaceId, sessionId, compacting, outcome) => {
     const workspace = workspaceId.trim();
     const session = sessionId.trim();
     if (!workspace || !session) return;
     set((state) => updateRecord(state, workspace, session, (record) => ({
       ...record,
       compacting,
+      compactionOutcome: outcome,
       errorActive: compacting ? false : record.errorActive,
       errorMessage: compacting ? null : record.errorMessage,
     })));

@@ -48,6 +48,8 @@ import type {
 } from "../../../app/types";
 import { isDesktopRuntime, normalizeDirectoryPath, safeStringify } from "../../../app/utils";
 import { conflictsWithOpenworkConnect } from "./mcp-connection-boundary";
+import { isOpencodeV2Client } from "../../../app/lib/opencode-v2-adapter";
+import { logoutV2Mcp } from "./chat-engine-mcp-auth";
 import { readChatEngineMcpStatus } from "./chat-engine-mcp-status";
 
 import type { OpenworkServerStore } from "./openwork-server-store";
@@ -113,6 +115,7 @@ export type McpConnectResult =
 export function createConnectionsStore(options: {
   checkDesktopAppRestriction: DesktopAppRestrictionChecker;
   client: () => Client | null;
+  chatClient?: () => Client | null;
   setClient: (value: Client | null) => void;
   projectDir: () => string;
   selectedWorkspaceId: () => string;
@@ -453,7 +456,7 @@ export function createConnectionsStore(options: {
     refreshToken: McpStatusRefreshToken,
   ) {
     if (disposed || snapshot.mcpAuthModalOpen || snapshot.mcpConnectingName) return;
-    const activeClient = options.client();
+    const activeClient = options.chatClient?.() ?? options.client();
     const projectDir = options.projectDir().trim();
     if (!activeClient || !projectDir) return;
     const attempted = await attemptSilentMcpReauth({
@@ -476,9 +479,7 @@ export function createConnectionsStore(options: {
       if (isCurrentRefresh()) setStateField("mcpStatus", null);
       const serverResult = await listMcpFromOpenworkServer(projectDir);
       if (serverResult) {
-        const failedNames = serverResult.engineSync?.status === "failed"
-          ? serverResult.engineSync.failures.map((failure) => failure.name).join(", ")
-          : "";
+        const failedCount = serverResult.engineSync?.status === "failed" ? serverResult.engineSync.failures.length : 0;
         const projectedStatuses = mcpStatusSynchronizer.project(
           refreshToken,
           serverResult.nextStatuses,
@@ -491,8 +492,8 @@ export function createConnectionsStore(options: {
           mcpLastUpdatedAt: Date.now(),
           mcpStatuses: projectedStatuses,
           managedOAuthAvailable: serverResult.managedOAuthAvailable,
-          mcpStatus: failedNames
-            ? `Some MCPs could not be registered with the engine: ${failedNames}. They may appear disconnected — try reloading the engine.`
+          mcpStatus: failedCount
+            ? t(failedCount === 1 ? "extensions.connector_load_one" : "extensions.connector_load_other", { count: String(failedCount) })
             : null,
         }));
         void healUnhealthyMcpEntries(serverResult.next, projectedStatuses, refreshToken);
@@ -1087,8 +1088,9 @@ export function createConnectionsStore(options: {
     mutateState((current) => ({
       ...current,
       mcpAuthEntry:
-        matchingQuickConnect ?? {
+        matchingQuickConnect ? { ...matchingQuickConnect, serverName: entry.name } : {
           name: entry.name,
+          serverName: entry.name,
           description: "",
           type: "remote",
           url: entry.config.url,
@@ -1138,7 +1140,11 @@ export function createConnectionsStore(options: {
     setStateField("mcpStatus", null);
 
     try {
-      if (canUseOpenworkServer && openworkClient && openworkWorkspaceId) {
+      const chatClient = options.chatClient?.();
+      const entry = state.mcpServers.find(server => server.name === safeName);
+      if (chatClient && isOpencodeV2Client(chatClient) && entry && !entry.managedOAuth) {
+        await logoutV2Mcp(chatClient, safeName);
+      } else if (canUseOpenworkServer && openworkClient && openworkWorkspaceId) {
         await openworkClient.logoutMcpAuth(openworkWorkspaceId, safeName);
       } else {
         if (!activeClient || !resolvedProjectDir) {

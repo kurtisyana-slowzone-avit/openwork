@@ -1,4 +1,5 @@
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client"
+import timers from "node:timers/promises"
 import { z } from "zod"
 import { fileName, readToolFile } from "./tool-files.js"
 import type { ToolApp, ToolDocument, ToolImage, ToolResult, ToolSpec } from "./types.js"
@@ -155,12 +156,67 @@ const AGENT_CHAT_TOOLS = [
 
 export const isAgentChatTool = (name: string) => AGENT_CHAT_TOOLS.includes(name)
 
+function retryAfterMs(value: string | null) {
+  if (!value) return 0
+  if (/^\d+$/.test(value)) return Number(value) * 1000
+  const date = Date.parse(value)
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : 0
+}
+
+function toolSubscription(client: Client, signal: AbortSignal, changed: () => void) {
+  const closing = new AbortController()
+  const lifetime = AbortSignal.any([signal, closing.signal])
+  let retryAfter: number | undefined
+  let missedChanges = false
+
+  async function watch() {
+    let stream = client.autoOpenedSubscription
+    let backoff = 500
+    while (!lifetime.aborted) {
+      if (stream) {
+        const cause = await stream.closed
+        if (cause === "local" || lifetime.aborted) return
+        backoff = 500
+      } else if (retryAfter === undefined) {
+        return
+      }
+      missedChanges = true
+      const wait = Math.max(backoff, retryAfter ?? 0) + Math.random() * backoff
+      if (wait > 2_147_483_647) return
+      await timers.setTimeout(Math.ceil(wait), undefined, { signal: lifetime })
+      if (lifetime.aborted) return
+      backoff = Math.min(backoff * 2, 15_000)
+      stream = await client.listen({ toolsListChanged: true }, { signal: lifetime, timeout: CONNECT_TIMEOUT_MS }).catch(() => undefined)
+      if (stream && !lifetime.aborted) {
+        missedChanges = false
+        changed()
+      }
+    }
+  }
+
+  return {
+    async fetch(input: string | URL, init?: RequestInit) {
+      if (new Headers(init?.headers).get("mcp-method") !== "subscriptions/listen") return fetch(input, init)
+      retryAfter = 0
+      const response = await fetch(input, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, lifetime]) : lifetime })
+      retryAfter = [429, 502, 503, 504].includes(response.status) ? retryAfterMs(response.headers.get("retry-after")) : undefined
+      return response
+    },
+    watch,
+    close() {
+      if (closing.signal.aborted) return
+      closing.abort()
+      if (missedChanges && !signal.aborted) changed()
+    },
+  }
+}
+
 export function agentChatMcpConnector(origin: string): McpConnector {
   return remoteMcpConnector({
     url: new URL("/mcp/agent-chat", origin).toString(),
     allowlist: AGENT_CHAT_TOOLS,
     reservedNames: new Set(),
-    redirect: "error",
+    refuseRedirects: true,
   })
 }
 
@@ -168,15 +224,24 @@ export function remoteMcpConnector(options: {
   url: string
   allowlist: string[]
   reservedNames: ReadonlySet<string>
-  redirect?: RequestRedirect
+  refuseRedirects?: boolean
 }): McpConnector {
   return async ({ token, signal, onToolsChanged }) => {
     const client = new Client({ name: "openwork-headless-runner", version: "0.1.0" }, {
       versionNegotiation: { mode: "auto" },
       ...(onToolsChanged ? { listChanged: { tools: { autoRefresh: false, onChanged: () => onToolsChanged() } } } : {}),
     })
+    const subscription = onToolsChanged ? toolSubscription(client, signal, onToolsChanged) : undefined
     const transport = new StreamableHTTPClientTransport(new URL(options.url), {
-      requestInit: { headers: { authorization: `Bearer ${token}` }, ...(options.redirect ? { redirect: options.redirect } : {}) },
+      requestInit: { headers: { authorization: `Bearer ${token}` } },
+      fetch: options.refuseRedirects ? async (input, init) => {
+        const response = await (subscription?.fetch ?? fetch)(input, { ...init, redirect: "manual" })
+        if (response.status >= 300 && response.status < 400) {
+          await response.body?.cancel()
+          throw new TypeError("Unexpected MCP redirect")
+        }
+        return response
+      } : subscription?.fetch,
     })
     const connectSignal = AbortSignal.any([signal, AbortSignal.timeout(CONNECT_TIMEOUT_MS)])
     const tools: ToolSpec[] = []
@@ -208,6 +273,7 @@ export function remoteMcpConnector(options: {
       throw error
     }
 
+    void subscription?.watch().catch(() => undefined)
     return {
       tools,
       async call(name, input, callSignal) {
@@ -220,6 +286,7 @@ export function remoteMcpConnector(options: {
         return formatToolResult(result)
       },
       async close() {
+        subscription?.close()
         await client.close().catch(() => undefined)
       },
     }

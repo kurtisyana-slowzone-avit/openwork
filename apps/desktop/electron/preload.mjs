@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer, webFrame, webUtils } from "electron";
 import { installBrowserShortcutFocusTracking } from "./browser-shortcut-focus.mjs";
+import { DESKTOP_STREAM_FETCH_CHANNEL } from "./stream-http-fetch.mjs";
 
 const NATIVE_DEEP_LINK_EVENT = "openwork:deep-link-native";
 const NATIVE_MENU_OPEN_SETTINGS_EVENT = "openwork:native-menu:open-settings";
@@ -11,6 +12,8 @@ const BROWSER_BOUNDS_INVALIDATED_EVENT = "openwork:browser:bounds-invalidated";
 
 let lastBrowserGeometry = null;
 let windowFullscreen = ipcRenderer.sendSync("openwork:window-fullscreen-sync") === true;
+let windowInView = ipcRenderer.sendSync("openwork:window-in-view-sync") !== false;
+const windowInViewListeners = new Set();
 
 async function sendBrowserGeometry(channel, bounds, ...args) {
   // Capture zoom in the same renderer turn as the CSS measurement, not after IPC.
@@ -89,6 +92,22 @@ function openLink(url, sessionId) {
 }
 
 if (process.isMainFrame) {
+  // Only signal a change in session scope. The native host already holds the
+  // runner credential; nothing from these events is forwarded to it.
+  let denScope;
+  const revokeTerminalSharing = () => ipcRenderer.send("openwork:computer-terminal:session-changed");
+  window.addEventListener("openwork-den-settings-changed", (event) => {
+    const { baseUrl, apiBaseUrl, activeOrgId } = /** @type {CustomEvent} */ (event).detail?.settings ?? {};
+    const nextScope = JSON.stringify([baseUrl, apiBaseUrl, activeOrgId]);
+    if (nextScope === denScope) return;
+    denScope = nextScope;
+    revokeTerminalSharing();
+  });
+  window.addEventListener("openwork-den-session-updated", (event) => {
+    const status = /** @type {CustomEvent} */ (event).detail?.status;
+    if (status === "signed_out" || status === "success") revokeTerminalSharing();
+  });
+
   installBrowserShortcutFocusTracking(window, (tabId) => {
     ipcRenderer.send("openwork:browser:shortcut-focus", tabId);
   });
@@ -156,11 +175,60 @@ try {
 }
 
 let durableAnalyticsEnabled = false;
-ipcRenderer.on("openwork:analytics:mode", (_event, enabled) => {
-  durableAnalyticsEnabled = enabled === true;
-});
+
+function openDesktopFetchStream(url, init, notify) {
+  const { port1, port2 } = new MessageChannel();
+  let closed = false;
+  const cancel = () => {
+    if (closed) return;
+    closed = true;
+    port1.close();
+  };
+  const disconnected = () => {
+    if (closed) return;
+    cancel();
+    notify({ type: "error", message: "Desktop stream disconnected." });
+  };
+  port1.onmessage = ({ data }) => {
+    if (closed) return;
+    if (data.type === "error" || data.type === "end" || (data.type === "headers" && !data.hasBody)) cancel();
+    notify(data);
+  };
+  port1.onmessageerror = disconnected;
+  port1.addEventListener("close", disconnected);
+  try {
+    ipcRenderer.postMessage(DESKTOP_STREAM_FETCH_CHANNEL, [url, init], [port2]);
+  } catch (error) {
+    cancel();
+    port2.close();
+    throw error;
+  }
+  return { pull: () => { if (!closed) port1.postMessage("pull"); }, cancel };
+}
+
+function pickApplicationAudio(notify) {
+  if (!navigator.userActivation.isActive || !document.hasFocus()) throw new Error("Choose an app from the main window.");
+  const { port1, port2 } = new MessageChannel();
+  let closed = false;
+  const cancel = () => { closed = true; port1.close(); };
+  port1.onmessage = ({ data }) => {
+    if (closed) return;
+    try {
+      notify(data);
+      if (data instanceof ArrayBuffer) port1.postMessage("next");
+      else if (data !== "ready") cancel();
+    } catch { cancel(); }
+  };
+  const disconnected = () => { if (!closed) { cancel(); notify("failed"); } };
+  port1.addEventListener("close", disconnected);
+  port1.onmessageerror = disconnected;
+  ipcRenderer.postMessage("openwork:media:application-audio", null, [port2]);
+  return cancel;
+}
 
 contextBridge.exposeInMainWorld("__OPENWORK_ELECTRON__", {
+  ...(process.isMainFrame && process.platform === "darwin" && ipcRenderer.sendSync("openwork:media:application-available") === true ? { pickApplicationAudio } : {}),
+  ...(process.isMainFrame ? { requestCamera: enable => ipcRenderer.invoke("openwork:media:camera", enable), openFetchStream: openDesktopFetchStream, floatingSurfaces: process.platform === "darwin" } : {}),
   invokeDesktop(command, ...args) {
     return ipcRenderer.invoke("openwork:desktop", command, ...args);
   },
@@ -170,9 +238,17 @@ contextBridge.exposeInMainWorld("__OPENWORK_ELECTRON__", {
       durableAnalyticsEnabled = ipcRenderer.sendSync("openwork:analytics:configure", config) === true;
     },
     enqueue(event, properties) {
-      return durableAnalyticsEnabled ? ipcRenderer.invoke("openwork:analytics:enqueue", event, properties) : false;
+      return durableAnalyticsEnabled
+        ? ipcRenderer.invoke("openwork:analytics:enqueue", event, properties) : false;
     },
     flush() { if (durableAnalyticsEnabled) ipcRenderer.send("openwork:analytics:flush"); },
+  },
+  windowInView: {
+    get() { return windowInView; },
+    onChange(callback) {
+      windowInViewListeners.add(callback);
+      return () => windowInViewListeners.delete(callback);
+    },
   },
   sessionPins: {
     read() { return ipcRenderer.sendSync("openwork:session-pins:read"); },
@@ -184,6 +260,11 @@ contextBridge.exposeInMainWorld("__OPENWORK_ELECTRON__", {
       const handler = (_event, payload) => callback(payload);
       ipcRenderer.on("openwork:computer:request", handler);
       return () => ipcRenderer.removeListener("openwork:computer:request", handler);
+    },
+    onPrivateValues(callback) {
+      const handler = (_event, payload) => callback(payload);
+      ipcRenderer.on("openwork:computer:private-values", handler);
+      return () => ipcRenderer.removeListener("openwork:computer:private-values", handler);
     },
   },
   dictation: {
@@ -213,6 +294,14 @@ contextBridge.exposeInMainWorld("__OPENWORK_ELECTRON__", {
       return ipcRenderer.invoke("openwork:remote-session-access:set", mode);
     },
   },
+  ...(process.isMainFrame ? {
+    computerTerminal: {
+      /** @param {string} [chatSourceId] */
+      start(chatSourceId) { return ipcRenderer.invoke("openwork:computer-terminal:start", chatSourceId); },
+      stop() { return ipcRenderer.invoke("openwork:computer-terminal:stop"); },
+      status() { return ipcRenderer.invoke("openwork:computer-terminal:status"); },
+    },
+  } : {}),
   fileSystem: {
     getPathForFile(file) {
       return webUtils.getPathForFile(file);
@@ -264,6 +353,9 @@ contextBridge.exposeInMainWorld("__OPENWORK_ELECTRON__", {
     },
     download() {
       return ipcRenderer.invoke("openwork:updater:download");
+    },
+    discardStaged(version) {
+      return ipcRenderer.invoke("openwork:updater:discardStaged", version);
     },
     installAndRestart() {
       return ipcRenderer.invoke("openwork:updater:installAndRestart");
@@ -326,6 +418,7 @@ contextBridge.exposeInMainWorld("__OPENWORK_ELECTRON__", {
     reorderTabs(tabIds) { return ipcRenderer.invoke("openwork:browser:reorderTabs", tabIds); },
     setProxy(proxy) { return ipcRenderer.invoke("openwork:browser:setProxy", proxy); },
     setControlEnabled(enabled) { return ipcRenderer.invoke("openwork:browser:setControlEnabled", enabled); },
+    setPhonePasskeysEnabled(enabled) { return ipcRenderer.invoke("openwork:browser:setPhonePasskeysEnabled", enabled); },
     setTabPageSize(tabId, key) { return ipcRenderer.invoke("openwork:browser:setTabPageSize", tabId, key); },
     startAgentTurn(sessionId) { return ipcRenderer.invoke("openwork:browser:startAgentTurn", sessionId); },
     endAgentTurn(sessionId) { return ipcRenderer.invoke("openwork:browser:endAgentTurn", sessionId); },
@@ -386,6 +479,7 @@ contextBridge.exposeInMainWorld("__OPENWORK_ELECTRON__", {
     initialDeepLinks: [],
     platform: normalizePlatform(process.platform),
     arch: process.arch,
+    osVersion: typeof process.getSystemVersion === "function" ? process.getSystemVersion() : null,
     isPackaged: ipcRenderer.sendSync("openwork:app-packaged-sync") === true,
     version: process.versions.electron,
     evalFatalBootstrapFailure: process.env.OPENWORK_EVAL_FATAL_DESKTOP_BOOTSTRAP_FAILURE ?? null,
@@ -434,6 +528,11 @@ ipcRenderer.on(NATIVE_MENU_ZOOM_EVENT, (_event, action) => {
 ipcRenderer.on(BROWSER_BOUNDS_INVALIDATED_EVENT, () => {
   lastBrowserGeometry = null;
   window.dispatchEvent(new Event(BROWSER_BOUNDS_INVALIDATED_EVENT));
+});
+
+ipcRenderer.on("openwork:window-in-view", (_event, inView) => {
+  windowInView = inView !== false;
+  for (const listener of windowInViewListeners) listener(windowInView);
 });
 
 ipcRenderer.on("openwork:window-fullscreen", (_event, fullscreen) => {

@@ -65,6 +65,7 @@ export const DEFAULT_FEED_SORT_BY: FeedSortBy = "activity";
 
 type SessionManagementState = {
   pinnedIds: string[];
+  promotedSideChatIdsByWorkspace: Record<string, string[]>;
   unreadIds: string[];
   workedAtById: Record<string, number>;
   feedPlacementById: Record<string, FeedPlacement>;
@@ -74,10 +75,15 @@ type SessionManagementState = {
   feedSortBy: FeedSortBy;
   orderByWorkspace: Record<string, string[]>;
   groupsByWorkspace: Record<string, WorkspaceGroupState>;
+  collapsedSectionKeys: string[];
 };
 
 type SessionManagementActions = {
+  setSectionCollapsed: (key: string, collapsed: boolean) => void;
   togglePin: (sessionId: string) => void;
+  promoteSideChat: (workspaceId: string, sessionId: string) => void;
+  unpromoteSideChat: (workspaceId: string, sessionId: string) => void;
+  pruneSideChatPromotions: (workspaceId: string, ownedIds: ReadonlySet<string>) => void;
   reorderPins: (sessionIds: string[]) => void;
   markUnread: (sessionId: string) => void;
   clearUnread: (sessionId: string) => void;
@@ -193,6 +199,20 @@ function reportSyncError(error: unknown): void {
   console.warn("[session-groups] server sync failed", error);
 }
 
+export async function createChatProject(workspaceId: string, label: string): Promise<string> {
+  const group = { id: `grp_${crypto.randomUUID()}`, label };
+  const version = beginSessionGroupMutation(workspaceId);
+  try {
+    const state = await sessionGroupSyncHandler?.createGroup(workspaceId, group);
+    if (!state?.groups.some((item) => item.id === group.id)) throw new Error("Project unavailable. Reconnect and try again.");
+    completeSessionGroupMutation(workspaceId, version, state);
+    return group.id;
+  } catch (error) {
+    completeSessionGroupMutation(workspaceId, version, null);
+    throw error;
+  }
+}
+
 export async function assignNewSessionGroup(workspaceId: string, sessionId: string, groupId: string | null): Promise<void> {
   if (groupId && !useSessionManagementStore.getState().groupsByWorkspace[workspaceId]?.groups.some((group) => group.id === groupId)) {
     throw new Error("Group is unavailable. Choose another destination.");
@@ -201,6 +221,7 @@ export async function assignNewSessionGroup(workspaceId: string, sessionId: stri
   try {
     const state = await sessionGroupSyncHandler?.assignGroup(workspaceId, sessionId, groupId);
     if (!state) throw new Error("Workspace is disconnected. Reconnect and try again.");
+    if (groupId && state.assignments[sessionId] !== groupId) throw new Error("Group is unavailable. Choose another destination.");
     completeSessionGroupMutation(workspaceId, version, state);
   } catch (error) {
     completeSessionGroupMutation(workspaceId, version, null);
@@ -209,20 +230,54 @@ export async function assignNewSessionGroup(workspaceId: string, sessionId: stri
 }
 
 function syncServerState(request: Promise<SessionGroupServerState | null> | undefined, workspaceId: string): void {
-  if (!request) return;
+  const cloud = workspaceId.startsWith("cloud:");
+  if (!request && !cloud) return;
   const version = beginSessionGroupMutation(workspaceId);
-  void request
-    .then((state) => completeSessionGroupMutation(workspaceId, version, state))
+  void Promise.resolve(request)
+    .then((state) => {
+      if (cloud && !state) throw new Error("Cloud is disconnected.");
+      completeSessionGroupMutation(workspaceId, version, state ?? null);
+    })
     .catch((error) => {
       completeSessionGroupMutation(workspaceId, version, null);
+      if (cloud) void import("@/components/ui/sonner").then(({ toast }) => toast.error("Couldn’t save the project change. Reconnect and try again."));
       reportSyncError(error);
     });
+}
+
+export function migrateSessionManagementState(persisted: unknown, version: number) {
+  if (version >= 1 || typeof persisted !== "object" || persisted === null) return persisted;
+  return { ...persisted, workedAtById: {} };
 }
 
 export const useSessionManagementStore = create<SessionManagementStore>()(
   persist(
     (set, get) => ({
       pinnedIds: [],
+      promotedSideChatIdsByWorkspace: {},
+      promoteSideChat: (workspaceId, sessionId) => set((state) => {
+        const ids = state.promotedSideChatIdsByWorkspace[workspaceId] ?? [];
+        if (ids.includes(sessionId)) return state;
+        return { promotedSideChatIdsByWorkspace: { ...state.promotedSideChatIdsByWorkspace, [workspaceId]: [...ids, sessionId] } };
+      }),
+      unpromoteSideChat: (workspaceId, sessionId) => set((state) => {
+        const ids = state.promotedSideChatIdsByWorkspace[workspaceId];
+        if (!ids?.includes(sessionId)) return state;
+        const promotedSideChatIdsByWorkspace = { ...state.promotedSideChatIdsByWorkspace };
+        const remaining = ids.filter((id) => id !== sessionId);
+        if (remaining.length) promotedSideChatIdsByWorkspace[workspaceId] = remaining;
+        else delete promotedSideChatIdsByWorkspace[workspaceId];
+        return { promotedSideChatIdsByWorkspace };
+      }),
+      pruneSideChatPromotions: (workspaceId, ownedIds) => set(state => {
+        const ids = state.promotedSideChatIdsByWorkspace[workspaceId];
+        if (!ids?.some(id => !ownedIds.has(id))) return state;
+        const promotedSideChatIdsByWorkspace = { ...state.promotedSideChatIdsByWorkspace };
+        const remaining = ids.filter(id => ownedIds.has(id));
+        if (remaining.length) promotedSideChatIdsByWorkspace[workspaceId] = remaining;
+        else delete promotedSideChatIdsByWorkspace[workspaceId];
+        return { promotedSideChatIdsByWorkspace };
+      }),
       unreadIds: [],
       workedAtById: {},
       feedPlacementById: {},
@@ -232,6 +287,13 @@ export const useSessionManagementStore = create<SessionManagementStore>()(
       feedSortBy: DEFAULT_FEED_SORT_BY,
       orderByWorkspace: {},
       groupsByWorkspace: {},
+      collapsedSectionKeys: [],
+
+      setSectionCollapsed: (key, collapsed) =>
+        set((state) => {
+          if (state.collapsedSectionKeys.includes(key) === collapsed) return state;
+          return { collapsedSectionKeys: collapsed ? [...state.collapsedSectionKeys, key] : state.collapsedSectionKeys.filter((item) => item !== key) };
+        }),
 
       togglePin: (sessionId) =>
         set((state) => {
@@ -260,8 +322,13 @@ export const useSessionManagementStore = create<SessionManagementStore>()(
             : state
         )),
 
-      noteActivity: (sessionId) =>
-        set((state) => ({ workedAtById: { ...state.workedAtById, [sessionId]: Date.now() } })),
+      noteActivity: (sessionId) => {
+        try {
+          set((state) => ({ workedAtById: { ...state.workedAtById, [sessionId]: Date.now() } }));
+        } catch (error) {
+          if (!(error instanceof DOMException && (error.name === "QuotaExceededError" || error.name === "SecurityError"))) throw error;
+        }
+      },
 
       placeInFeed: (sessionId, key) =>
         set((state) => (Number.isFinite(key)
@@ -294,7 +361,7 @@ export const useSessionManagementStore = create<SessionManagementStore>()(
         )),
 
       assignGroup: (workspaceId, sessionId, groupId) => {
-        set((state) => {
+        if (!workspaceId.startsWith("cloud:")) set((state) => {
           const ws = state.groupsByWorkspace[workspaceId] ?? EMPTY_GROUP_STATE;
           const nextGroupId = groupId && ws.groups.some((group) => group.id === groupId) ? groupId : null;
           if ((ws.assignments[sessionId] ?? null) === nextGroupId) return state;
@@ -320,7 +387,7 @@ export const useSessionManagementStore = create<SessionManagementStore>()(
       createGroup: (workspaceId, label) => {
         const id = `grp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
         const group = { id, label };
-        set((state) => {
+        if (!workspaceId.startsWith("cloud:")) set((state) => {
           const ws = state.groupsByWorkspace[workspaceId] ?? EMPTY_GROUP_STATE;
           return {
             groupsByWorkspace: {
@@ -333,7 +400,7 @@ export const useSessionManagementStore = create<SessionManagementStore>()(
       },
 
       renameGroup: (workspaceId, groupId, label) => {
-        set((state) => {
+        if (!workspaceId.startsWith("cloud:")) set((state) => {
           const ws = state.groupsByWorkspace[workspaceId] ?? EMPTY_GROUP_STATE;
           const target = ws.groups.find((group) => group.id === groupId);
           if (!target || target.label === label) return state;
@@ -351,7 +418,7 @@ export const useSessionManagementStore = create<SessionManagementStore>()(
       },
 
       reorderGroups: (workspaceId, groupIds) => {
-        set((state) => {
+        if (!workspaceId.startsWith("cloud:")) set((state) => {
           const ws = state.groupsByWorkspace[workspaceId] ?? EMPTY_GROUP_STATE;
           const byId = new Map(ws.groups.map((group) => [group.id, group]));
           const used = new Set<string>();
@@ -425,7 +492,7 @@ export const useSessionManagementStore = create<SessionManagementStore>()(
         const sessionIds = Object.entries(ws.assignments)
           .filter(([, assignedGroupId]) => assignedGroupId === groupId)
           .map(([sessionId]) => sessionId);
-        set((state) => {
+        if (!workspaceId.startsWith("cloud:")) set((state) => {
           const ws = state.groupsByWorkspace[workspaceId] ?? EMPTY_GROUP_STATE;
           const groups = ws.groups.filter((g) => g.id !== groupId);
           const assignments = { ...ws.assignments };
@@ -456,15 +523,23 @@ export const useSessionManagementStore = create<SessionManagementStore>()(
 
       forgetWorkspace: (workspaceId) =>
         set((state) => {
-          if (!(workspaceId in state.orderByWorkspace) && !(workspaceId in state.groupsByWorkspace)) return state;
+          if (!(workspaceId in state.orderByWorkspace) && !(workspaceId in state.groupsByWorkspace)
+            && !(workspaceId in state.promotedSideChatIdsByWorkspace)) return state;
           const { [workspaceId]: _o, ...orderRest } = state.orderByWorkspace;
           const { [workspaceId]: _g, ...groupsRest } = state.groupsByWorkspace;
-          return { orderByWorkspace: orderRest, groupsByWorkspace: groupsRest };
+          const { [workspaceId]: _p, ...promotedRest } = state.promotedSideChatIdsByWorkspace;
+          return { orderByWorkspace: orderRest, groupsByWorkspace: groupsRest, promotedSideChatIdsByWorkspace: promotedRest };
         }),
     }),
     {
       name: "openwork.react.sessionManagement",
       storage: createJSONStorage(sessionManagementStorage),
+      partialize: state => ({
+        ...state,
+        groupsByWorkspace: Object.fromEntries(Object.entries(state.groupsByWorkspace).filter(([id]) => !id.startsWith("cloud:"))),
+      }),
+      version: 1,
+      migrate: migrateSessionManagementState,
     },
   ),
 );

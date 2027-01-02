@@ -3,6 +3,69 @@ title: "Changelog"
 description: "OpenWork release notes: new features, improvements, and bug fixes."
 "og:description": "OpenWork release notes: new features, improvements, and bug fixes."
 ---
+<Update label="December 31st" tags={["🚀 New Features", "🐛 Bug Fixes"]}>
+
+  ## [v0.18.85](https://github.com/different-ai/openwork/compare/v0.18.84...v0.18.85): Recover from model errors without losing your message
+
+  - **Chat tells you what to do when a model fails.** If a provider rejects your key, requires payment or refuses a request, chat explains why and helps you reconnect or change models. Before you send to a model that just failed, OpenWork warns you and keeps your draft. Retry can continue a partial reply, or check what already changed before repeating an action.
+  - **Test a model before you rely on it.** In the desktop app, **Test connection** sends one short message to your own model and shows whether the key, credit or access is the problem. If you're signed out, your first message now uses a model that's available. Local models without tool support accept plain chats. Groq's moderation models no longer appear in the model list, and Qwen4 no longer offers a Medium reasoning level that its server would reject.
+  - **Quote a reply in the chat you're in.** Select text in a reply and choose **Add to chat**, or **Ask in side chat** to discuss it separately. To turn on an automation the agent proposes, click its card. Long chats show fewer gaps when you scroll or resize, and queued follow-ups say what they're waiting for. In a web browser, right-click menus are now as compact as the desktop ones.
+  - **Idle browser tabs use less memory.** The desktop browser now slows hidden tabs that aren't in use. After ten idle minutes, it can also unload a reference page the agent opened. The tab stays in your chat and reloads when you return. Tabs you opened yourself and pages with forms or media stay loaded. On a Mac, artifact windows stay open while you switch tabs and chats.
+  - **Connected tools can show more in chat.** Interactive views can ask to use your microphone or camera, and nothing is shared until you allow it. If a view doesn't load, **Retry view** reloads it without repeating the action. Searching for a tool by its exact name now finds it first, and scheduled Slack posts sent as you keep their tables lined up.
+  - **For admins and self-hosters: clearer blocks and lighter tracing.** When a team rule blocks a shell command, the message no longer repeats the command, which could contain private input. If you use Sentry, about one in eight API processes now traces libraries automatically, chosen at startup. Set `DEN_SENTRY_ESM_HOOK_MODE=always_on` to keep it on every process. Error reporting is unchanged, and so are Render deployments until you choose a baseline service.
+
+</Update>
+
+<Update label="December 23rd" tags={["🚀 New Features", "🐛 Bug Fixes"]}>
+
+  ## [v0.18.83](https://github.com/different-ai/openwork/compare/v0.18.82...v0.18.83): Clearer Slack messages, with charts and files in the thread
+
+  - **See trends as charts in Slack.** Messages from OpenWork can include a chart. When some of the data is missing, you get a readable table instead.
+  - **Share a generated file where you asked for it.** When OpenWork makes a PNG or CSV during a Slack conversation, you can confirm sharing it in that same thread.
+  - **Send a separate message from a thread.** Ask OpenWork to DM an earlier draft to a teammate, and it sends the draft without the surrounding conversation. If a send is blocked, it explains your options.
+  - **No more duplicate posts.** OpenWork prevents overlapping posts from its Slack bot, and tells you when only part of a message was confirmed.
+  - **For admins: easier organization settings.** Settings are readable in dark mode, and AI providers open when you click their name. The Slack guides explain how to turn on file uploads for a new or existing connection.
+
+</Update>
+
+<Update label="December 22nd" tags={["🚀 New Features", "🐛 Bug Fixes"]}>
+
+  ## [v0.18.82](https://github.com/different-ai/openwork/compare/v0.18.81...v0.18.82): Pick up where you left off when you reopen the app
+
+  - **The desktop app reopens your last conversation.** Before, it started on an empty task. You can also start typing a new task while your workspace connects, and send it once the workspace is ready. Long conversations reopen faster, at the message you were reading.
+  - **Browser tasks keep running when you look away.** Switch to another chat or tab, or close the browser panel, and the work continues. Before, a task could stall until you brought its page back.
+  - **Sign-in problems are easier to get past.** After you sign in with ChatGPT, your models appear without a restart, and local MCP servers sign in correctly on the current chat engine. Chat also suggests a shorter request or another model when a request is too large or you reach a daily limit.
+  - **For admins: more control over routing, updates and billing.** Drag models into order in a Smart Router to decide which one wins a tie. If your organization revokes a desktop update that was already downloaded, quitting the app no longer installs it. Retrying a Team or Enterprise checkout reopens the same payment page instead of starting a second purchase.
+  - **For self-hosters: password resets and SSO without the dashboard.** If your installation can't send email, administrators can copy a one-time password reset link from Members. The deployment job can set up SSO on a new installation, rotate its credentials without turning sign-in off, and preview or apply a configuration file.
+  - **For self-hosters: security updates that need action.** Update to the new images for the Next.js and MySQL client fixes. Standalone installations now need Node 24.24.0 or later within Node 24. `openwork config diff` and `openwork config deploy` now exit with code 2 when they find or apply changes, so check any scripts that use them.
+
+</Update>
+
+<Update label="December 15th" tags={["🐛 Bug Fixes", "🚀 New Features"]}>
+
+  ## [v0.18.81](https://github.com/different-ai/openwork/compare/v0.18.80...v0.18.81): Keep your tools up to date after a connection drops
+
+  - **Desktop refreshes your tools after a disconnect.** If a server restarts while you’re working, the new engine reconnects to tool updates automatically. It picks up changes made while offline and listens for new ones without requiring a manual reconnect.
+  - **Spending limits stop retries.** When a provider declines a request because you’ve reached a spending limit, Desktop stops retrying and shows where to check usage. OpenWork also checks whether a program is already signed in before asking for a private value.
+  - **Sign-up and invitations are easier to complete.** Screen readers and autofill recognize the password field more reliably. People joining a single-organization deployment can use the verification code in their invitation flow.
+  - **For admins: choose Enterprise in Billing.** Where card billing is available, you can buy Enterprise for $25 per person per month or switch from Team. Annual contracts remain available. TrueFoundry routes with unverified or retired pricing no longer use stale rates.
+  - **For self-hosters: fewer 502 errors after idle periods.** The API now lets the managed AWS load balancer close idle connections first, avoiding a race that could interrupt the next request. Startup diagnostics now identify database and TLS configuration errors before sign-in starts. The network guide also lists AI Gateway outbound IP addresses.
+
+</Update>
+
+<Update label="December 14th" tags={["🚀 New Features", "🐛 Bug Fixes", "🏗️ Refactoring"]}>
+
+  ## [v0.18.80](https://github.com/different-ai/openwork/compare/v0.18.79...v0.18.80): Visual Office previews, smoother chat, and more self-hosted features by default
+
+  - **Word and PowerPoint files render visually beside chat.** Opening a `.docx` or `.pptx` workspace file in the side panel now displays formatted pages and slides—with layouts, styles, tables, charts, images, and links—instead of a plain text outline.
+  - **Chat stays fast, steady, and easier to follow.** Reopening large conversations scrolled to older messages no longer freezes the app, and retired remote links stop polling in the background. Agent questions now appear as compact inline choices that clear when answered or stopped, interactive apps stay mounted while replies stream, failed chats show a red dot in the sidebar, pressing Stop returns attached files from unsent follow-ups, and the computer picker lists ready computers with a guided **Add a computer…** step. The built-in browser's "Secrets for this chat" key button and dialog have been removed; private-value requests remain in chat.
+  - **Team skills and Cloud Coding work more reliably.** Skills imported or synced from GitHub now bring all supporting files in their folder (including images), keep their last working version if a file breaks a size rule, and are read-only in OpenWork so edits are not overwritten on the next sync. You can upload skill `.zip` archives up to 40 MB and download large archives directly from the dashboard, newly published skills work right away from Library, and Cloud Coding opens pull requests directly from chat with OpenWork credited as co-author.
+  - **For admins: deeper AI Gateway, SCIM, and rollout controls.** TrueFoundry integrations now verify admin keys without hitting tenant seat limits, discover virtual-model routes and Auto Routing with accurate spend reporting, and let admins delegate hard budget enforcement to the provider while keeping OpenWork spend logging. Bedrock operators can opt selected roles into verified email attribution, SCIM directory sync scales past 100 users with a higher per-organization rate limit, and twelve completed features are now standard on Cloud—with eleven enabled by default on self-hosted installations while keeping existing settings intact.
+  - **For self-hosters: stronger Enterprise setup, migration, and Kubernetes support.** Config exports and imports now migrate eligible member Desktop Automations (arriving paused), editing a paused Automation keeps it paused, and grandfathered self-hosted Enterprise workspaces keep audit capture across upgrades. Enterprise Desktop confirms custom HTTPS API hostnames before sign-in, supports same-origin `/api/den` proxies, and allows private corporate or VPN DNS for confirmed Enterprise app hosts. The Helm chart adds Standard and Minimal installation profiles, digest image pinning, opt-in AI Gateway Ingress, and Gateway API `HTTPRoute` support across all services, alongside MySQL `verify-full` hostname checks, `utf8mb4` startup hardening, and stricter single-organization workspace bootstrap isolation.
+  - **Clearer product pages and self-hosting guides.** New and updated guides cover phased self-hosted rollouts, Workbot and cloud agent provider eligibility, Concentrate as an LLM provider, skill archive limits, and side-by-side self-hosting comparisons.
+
+</Update>
+
 <Update label="November 23rd" tags={["🚀 New Features", "🐛 Bug Fixes"]}>
 
   ## [v0.18.72](https://github.com/different-ai/openwork/compare/v0.18.71...v0.18.72): Bring your team's skills into OpenWork with their files

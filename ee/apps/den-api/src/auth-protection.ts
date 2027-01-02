@@ -2,9 +2,7 @@ import { createHash, createHmac } from "node:crypto"
 import { eq } from "@openwork-ee/den-db/drizzle"
 import { RateLimitTable } from "@openwork-ee/den-db/schema"
 import { createDenTypeId } from "@openwork-ee/utils/typeid"
-import { ZxcvbnFactory } from "@zxcvbn-ts/core"
-import { adjacencyGraphs, dictionary as commonPasswordDictionary } from "@zxcvbn-ts/language-common"
-import { dictionary as englishPasswordDictionary, translations as englishPasswordTranslations } from "@zxcvbn-ts/language-en"
+import { firstFailedPasswordRule } from "@openwork/types/den/password-policy"
 import { db } from "./db.js"
 import { env } from "./env.js"
 import { appLogger } from "./observability/logger.js"
@@ -13,8 +11,6 @@ export const EMAIL_PASSWORD_SIGN_IN_PATH = "/api/auth/sign-in/email"
 export const EMAIL_PASSWORD_SIGN_UP_PATH = "/api/auth/sign-up/email"
 export const CHANGE_PASSWORD_PATH = "/api/auth/change-password"
 export const RESET_PASSWORD_PATH = "/api/auth/reset-password"
-export const MIN_PASSWORD_LENGTH = 8
-export const MAX_PASSWORD_LENGTH = 32
 export const MIN_PASSWORD_STRENGTH_SCORE = 3
 export const LOGIN_LOCKOUT_FAILURE_THRESHOLD = 5
 export const LOGIN_LOCKOUT_FAILURE_WINDOW_MS = 60 * 60 * 1000
@@ -43,15 +39,6 @@ type PasswordPolicyViolation = {
   error: string
   message: string
 }
-
-const passwordStrengthEstimator = new ZxcvbnFactory({
-  translations: englishPasswordTranslations,
-  graphs: adjacencyGraphs,
-  dictionary: {
-    ...commonPasswordDictionary,
-    ...englishPasswordDictionary,
-  },
-})
 
 function normalizedPath(request: Request) {
   const path = new URL(request.url).pathname
@@ -251,49 +238,8 @@ function getPasswordStrengthMessage(feedback: { warning: string | null; suggesti
 }
 
 function getPasswordPolicyViolation(password: string): PasswordPolicyViolation | null {
-  if (password.length < MIN_PASSWORD_LENGTH) {
-    return {
-      error: "password_too_short",
-      message: `Password must be at least ${MIN_PASSWORD_LENGTH} characters.`,
-    }
-  }
-
-  if (password.length > MAX_PASSWORD_LENGTH) {
-    return {
-      error: "password_too_long",
-      message: `Password must be at most ${MAX_PASSWORD_LENGTH} characters.`,
-    }
-  }
-
-  if (!/[A-Z]/u.test(password)) {
-    return {
-      error: "password_missing_uppercase",
-      message: "Password must include at least one uppercase letter.",
-    }
-  }
-
-  if (!/[a-z]/u.test(password)) {
-    return {
-      error: "password_missing_lowercase",
-      message: "Password must include at least one lowercase letter.",
-    }
-  }
-
-  if (!/[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]/u.test(password)) {
-    return {
-      error: "password_missing_special_character",
-      message: "Password must include at least one special character.",
-    }
-  }
-
-  if (!/[0-9]/u.test(password)) {
-    return {
-      error: "password_missing_digit",
-      message: "Password must include at least one digit.",
-    }
-  }
-
-  return null
+  const rule = firstFailedPasswordRule(password)
+  return rule ? { error: rule.id, message: rule.message } : null
 }
 
 export async function isPasswordCompromised(password: string, fetchPasswordRange: PwnedPasswordsFetch = fetch) {
@@ -393,6 +339,7 @@ export async function getWeakPasswordResponse(request: Request) {
     return null
   }
 
+  const { passwordStrengthEstimator } = await import("./password-strength.js")
   const result = passwordStrengthEstimator.check(input.password, input.userInputs)
   if (result.score >= MIN_PASSWORD_STRENGTH_SCORE) {
     return null

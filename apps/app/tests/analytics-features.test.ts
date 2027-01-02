@@ -9,6 +9,19 @@ function fixture() {
   return { events, analytics, observe: createFeatureToolObserver(analytics) };
 }
 
+test("desktop run reports keep event loss separate from completion and discard unrecognized values", () => {
+  const { analytics, events } = fixture();
+  for (const [eventFailure, deliveryFailure] of [["unreachable", "conflict"], ["rejected", "lease_lost"], ["private reply", "private error"]]) {
+    recordDesktopAutomationLifecycle(analytics, { phase: "finished", outcome: "succeeded", eventFailure, delivered: false, deliveryFailure });
+  }
+  const base = { placement: "desktop", outcome: "succeeded", completion_acknowledged: false };
+  expect(events.map(item => item.properties)).toEqual([
+    { ...base, event_delivery_failure: "unreachable", completion_failure: "conflict" },
+    { ...base, event_delivery_failure: "rejected", completion_failure: "lease_lost" },
+    base,
+  ]);
+});
+
 test("skill and connector identities explicitly project safe fields, never names, URLs or non-builtin skill ids", () => {
   const { analytics, events } = fixture();
   const local: { skill_source: "local"; skill_id: string; name: string } = { skill_source: "local", skill_id: "/private/skill", name: "private skill" };
@@ -91,14 +104,30 @@ test("native skill origins never emit their private registry ids", () => {
 test("desktop lifecycle IPC accepts only fixed phases/outcomes and projects away assignment data", () => {
   const { analytics, events } = fixture();
   recordDesktopAutomationLifecycle(analytics, { phase: "started", instructions: "private instructions", workspaceId: "private" });
-  recordDesktopAutomationLifecycle(analytics, { phase: "finished", outcome: "failed", error: "private message" });
+  recordDesktopAutomationLifecycle(analytics, { phase: "finished", outcome: "failed", failureCategory: "auth", delivered: false, error: "private message" });
+  recordDesktopAutomationLifecycle(analytics, { phase: "finished", outcome: "failed", failureCategory: "/private/file" });
+  recordDesktopAutomationLifecycle(analytics, { phase: "finished", outcome: "cancelled", failureCategory: "cancelled" });
+  recordDesktopAutomationLifecycle(analytics, { phase: "finished", outcome: "failed", failureCategory: "timeout", failureStage: "run", failureDetail: "waiting_permission", suspended: true, delivered: false, deliveryFailure: "unreachable" });
+  recordDesktopAutomationLifecycle(analytics, { phase: "finished", outcome: "failed", failureStage: "/private/stage", failureDetail: "private detail", suspended: "private", deliveryFailure: "private" });
   recordDesktopAutomationLifecycle(analytics, { phase: "finished", outcome: "private outcome" });
   recordDesktopAutomationLifecycle(analytics, { phase: "private phase" });
   recordDesktopAutomationLifecycle(analytics, null);
   expect(events).toEqual([
     { event: "automation_run_started", properties: { placement: "desktop" } },
+    { event: "automation_run_finished", properties: { placement: "desktop", outcome: "failed", failure_category: "auth", completion_acknowledged: false } },
+    { event: "automation_run_finished", properties: { placement: "desktop", outcome: "failed" } },
+    { event: "automation_run_finished", properties: { placement: "desktop", outcome: "cancelled", failure_category: "cancelled" } },
+    { event: "automation_run_finished", properties: { placement: "desktop", outcome: "failed", failure_category: "timeout", failure_stage: "run", failure_detail: "waiting_permission", run_suspended: true, completion_acknowledged: false, completion_failure: "unreachable" } },
     { event: "automation_run_finished", properties: { placement: "desktop", outcome: "failed" } },
   ]);
+});
+
+test("desktop schedules retain only known model output failures", () => {
+  const { analytics, events } = fixture();
+  for (const detail of ["context_overflow", "output_limit", "invalid_output", "private model output"]) {
+    recordDesktopAutomationLifecycle(analytics, { phase: "finished", outcome: "failed", failureCategory: "engine_model", failureStage: "run", failureDetail: detail });
+  }
+  expect(events.map(({ properties }) => properties.failure_detail)).toEqual(["context_overflow", "output_limit", "invalid_output", undefined]);
 });
 
 function part(tool: string, status = "completed", input: unknown = {}, output: unknown = "done") {

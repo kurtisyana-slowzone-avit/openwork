@@ -12,9 +12,12 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import type { McpDirectoryInfo } from "@/app/constants";
-import { opencodeMcpAuth } from "@/app/lib/desktop";
+import { isOpencodeV2Client } from "@/app/lib/opencode-v2-adapter";
+import { authenticateChatMcp } from "./chat-engine-mcp-auth";
+import { openDesktopUrl, opencodeMcpAuth } from "@/app/lib/desktop";
 import { featureAnalytics } from "@/app/lib/analytics";
 import { connectorAnalyticsIdentity } from "@/react-app/domains/connections/analytics-feature-identities";
+import { PublicPart } from "@/react-app/kernel/modules/public-part";
 import { unwrap } from "@/app/lib/opencode";
 import { getMcpIdentityKey, validateMcpServerName } from "@/app/mcp";
 import type { Client } from "@/app/types";
@@ -24,11 +27,6 @@ import { Button } from "@/components/ui/button";
 import { resolveMcpStatusByIdentity } from "./mcp-status-synchronization";
 
 const MCP_AUTH_DISCOVERY_TIMEOUT_MS = 15_000;
-
-type McpStatusEntry = {
-  status?: string;
-  error?: string;
-};
 
 function isSlackMcpEntry(entry: McpDirectoryInfo, slug: string): boolean {
   return slug === "slack" || entry.serverName === "slack" || entry.url === "https://mcp.slack.com/mcp";
@@ -64,7 +62,7 @@ export function McpAuthModal(props: McpAuthModalProps) {
   const [error, setError] = useState<string | null>(null);
   const [needsReload, setNeedsReload] = useState(false);
   const [alreadyConnected, setAlreadyConnected] = useState(false);
-  const [authInProgress, setAuthInProgress] = useState(false);
+  const browserUrl = useRef<string | null>(null);
   const [statusChecking, setStatusChecking] = useState(false);
   const [reloadNotice, setReloadNotice] = useState<string | null>(null);
   const [cliAuthBusy, setCliAuthBusy] = useState(false);
@@ -74,6 +72,8 @@ export function McpAuthModal(props: McpAuthModalProps) {
   const [reloadStarting, setReloadStarting] = useState(false);
   const [reloadSatisfied, setReloadSatisfied] = useState(false);
   const [forceStopBusySessionID, setForceStopBusySessionID] = useState<string | null>(null);
+
+  const currentAttempt = useRef<AbortController | null>(null);
 
   const previousOpenRef = useRef(false);
   const previousEntryNameRef = useRef<string | null>(null);
@@ -148,20 +148,23 @@ export function McpAuthModal(props: McpAuthModalProps) {
       const message = err instanceof Error ? err.message : t("mcp.auth.failed_to_start_oauth");
       setError(message);
       setLoading(false);
-      setAuthInProgress(false);
+      browserUrl.current = null;
       return;
     }
 
-    if (!forceRetry && authInProgress) {
+    if (!forceRetry && currentAttempt.current && !currentAttempt.current.signal.aborted) {
       return;
     }
 
+    currentAttempt.current?.abort();
+    const controller = new AbortController();
+    currentAttempt.current = controller;
     setError(null);
     setNeedsReload(false);
     setAlreadyConnected(false);
     setReloadNotice(null);
     setLoading(true);
-    setAuthInProgress(true);
+    browserUrl.current = null;
     let authAttempted = false;
     let authSucceeded = false;
 
@@ -173,6 +176,7 @@ export function McpAuthModal(props: McpAuthModalProps) {
       }
 
       const statusEntry = await fetchMcpStatus(slug);
+      if (controller.signal.aborted) return;
       if (isSlackMcpEntry(props.entry, slug) && isDynamicClientRegistrationError(readStatusError(statusEntry))) {
         setError(t("mcp.auth.slack_client_registration_required"));
         return;
@@ -193,11 +197,11 @@ export function McpAuthModal(props: McpAuthModalProps) {
       }
 
       authAttempted = true;
-      const result = await props.client.mcp.auth.authenticate({
-        name: slug,
-        directory,
-      });
-      const status = unwrap(result) as McpStatusEntry;
+      const status = await authenticateChatMcp(props.client, slug, directory, async (url) => {
+        browserUrl.current = url;
+        await openDesktopUrl(url);
+      }, controller.signal);
+      if (controller.signal.aborted) return;
 
       if (status.status === "connected") {
         authSucceeded = true;
@@ -218,6 +222,7 @@ export function McpAuthModal(props: McpAuthModalProps) {
         setError(t("mcp.auth.authorization_still_required"));
       }
     } catch (err) {
+      if (controller.signal.aborted) return;
       if (authAttempted && !authSucceeded) featureAnalytics.connectionSignInFailed(connectorAnalyticsIdentity(props.entry));
       const message = err instanceof Error ? err.message : t("mcp.auth.failed_to_start_oauth");
 
@@ -254,8 +259,11 @@ export function McpAuthModal(props: McpAuthModalProps) {
         setError(message);
       }
     } finally {
-      setLoading(false);
-      setAuthInProgress(false);
+      if (currentAttempt.current === controller) {
+        currentAttempt.current = null;
+        setLoading(false);
+        browserUrl.current = null;
+      }
     }
   };
 
@@ -315,10 +323,10 @@ export function McpAuthModal(props: McpAuthModalProps) {
 
     if (props.reloadRequired && !reloadSatisfied) {
       setAwaitingReload(true);
-      return;
+    } else {
+      void startAuth(false);
     }
-
-    void startAuth(false);
+    return () => currentAttempt.current?.abort();
   }, [props.open, props.entry, props.client, props.reloadRequired]);
 
   useEffect(() => {
@@ -378,6 +386,10 @@ export function McpAuthModal(props: McpAuthModalProps) {
   }, [props.open, awaitingReload, props.reloadBlocked, props.onReloadEngine, props.entry]);
 
   const handleRetry = () => {
+    if (browserUrl.current) {
+      void openDesktopUrl(browserUrl.current).catch(() => setError(t("mcp.auth.failed_to_start_oauth")));
+      return;
+    }
     void startAuth(true);
   };
 
@@ -398,11 +410,12 @@ export function McpAuthModal(props: McpAuthModalProps) {
   };
 
   const handleClose = () => {
+    currentAttempt.current?.abort();
     setError(null);
     setLoading(false);
     setAlreadyConnected(false);
     setNeedsReload(false);
-    setAuthInProgress(false);
+    browserUrl.current = null;
     setStatusChecking(false);
     setReloadNotice(null);
     setCliAuthBusy(false);
@@ -453,7 +466,11 @@ export function McpAuthModal(props: McpAuthModalProps) {
 
   const isBusy = loading || statusChecking;
   const isPreparingReload = awaitingReload || reloadStarting;
-  const serverName = props.entry?.name ?? "MCP Server";
+  const serverName = props.entry?.name ?? "Connector";
+  const phase = isBusy ? "waiting"
+    : error ? "error"
+    : isPreparingReload || reloadNotice ? (props.reloadBlocked ? "blocked" : "reload")
+    : alreadyConnected ? "connected" : "instructions";
 
   return (
     <Dialog
@@ -467,7 +484,9 @@ export function McpAuthModal(props: McpAuthModalProps) {
           <DialogTitle>
             {t("mcp.auth.connect_server", { server: serverName })}
           </DialogTitle>
-          <DialogDescription>{t("mcp.auth.open_browser_signin")}</DialogDescription>
+          <PublicPart path="connections.signIn.mcp" value={{ phase }}>
+            <DialogDescription>{t("mcp.auth.open_browser_signin")}</DialogDescription>
+          </PublicPart>
         </DialogHeader>
 
         <div className="min-h-0 flex-1 space-y-5 overflow-y-auto">
@@ -478,7 +497,9 @@ export function McpAuthModal(props: McpAuthModalProps) {
               </div>
               <div className="space-y-2">
                 <p className="text-sm font-medium text-gray-12">{t("mcp.auth.waiting_authorization")}</p>
-                <p className="text-xs text-gray-10">{t("mcp.auth.follow_browser_steps")}</p>
+                <PublicPart path="connections.signIn.mcp.guidance" value={{ label: t("mcp.auth.follow_browser_steps") }}>
+                  {({ label }) => <p className="text-xs text-gray-10">{label}</p>}
+                </PublicPart>
                 <button
                   type="button"
                   className="text-xs text-gray-10 underline underline-offset-2 transition-colors hover:text-gray-11"
@@ -601,7 +622,7 @@ export function McpAuthModal(props: McpAuthModalProps) {
                 </div>
               )}
 
-              {isInvalidRefreshToken() ? (
+              {isInvalidRefreshToken() && props.client && !isOpencodeV2Client(props.client) ? (
                 <div className="space-y-2 pt-2">
                   <p className="text-xs text-red-11">{t("mcp.auth.invalid_refresh_token")}</p>
                   {isDesktopRuntime() ? (
@@ -661,7 +682,9 @@ export function McpAuthModal(props: McpAuthModalProps) {
               <div className="rounded-xl border border-gray-6/60 bg-gray-1/40 p-4 text-sm text-gray-11">
                 <div className="space-y-3">
                   <p>{t("mcp.auth.waiting_authorization")}</p>
-                  <p className="text-xs text-gray-10">{t("mcp.auth.follow_browser_steps")}</p>
+                  <PublicPart path="connections.signIn.mcp.guidance" value={{ label: t("mcp.auth.follow_browser_steps") }}>
+                    {({ label }) => <p className="text-xs text-gray-10">{label}</p>}
+                  </PublicPart>
                   <button
                     type="button"
                     className="text-left text-xs text-gray-10 underline underline-offset-2 transition-colors hover:text-gray-11"

@@ -47,7 +47,7 @@ for (const [name, target, build] of scopedBuilds) {
     const scope = job(source, "scope");
     assert.doesNotMatch(scope, /\b(?:pnpm|docker)\b|^    (?:services|needs|environment):/m);
     assert.match(scope, /fetch-depth: 2/);
-    assert.match(scope, /node-version: 24\.22\.1/);
+    assert.match(scope, /node-version: 24\.24\.0/);
     assert.match(scope, /continue-on-error: true/);
     assert.ok(scope.includes(`node .github/scripts/build-inputs.mjs --target ${target} --base "$BASE_SHA" --head "$HEAD_SHA"`));
     assert.match(scope, /BASE_SHA: \$\{\{ github\.event\.before \}\}/);
@@ -152,12 +152,27 @@ test("runtime/SDK/contract/API-docs inputs exclude unrelated landing, docs and s
   ]) for (const path of paths) assert.equal(isBuildAffected(target, [path]), true, `${target}: ${path}`);
 });
 
-function dockerSources() {
-  return read("ee/apps/den-worker-runtime/Dockerfile.daytona-snapshot").split("\n")
+function dockerSources(recipe = "ee/apps/den-worker-runtime/Dockerfile.daytona-snapshot") {
+  return read(recipe).split("\n")
     .filter((line) => /^COPY\s/.test(line) && !/^COPY\s+--from=/.test(line))
     .flatMap((line) => line.split(/\s+/).slice(1, -1))
     .map((source) => source.replace(/\/$/, ""));
 }
+
+test("UI build contexts include the release reader without copying the module development host", () => {
+  const reader = "packages/module-host/source/release.mjs";
+  for (const [target, recipe] of [
+    ["runtime", "ee/apps/den-worker-runtime/Dockerfile.daytona-snapshot"],
+    ["client-web", "packaging/docker/Dockerfile.den-gateway"],
+    ["den-web", "packaging/docker/Dockerfile.den-web"],
+  ]) {
+    const sources = dockerSources(recipe);
+    assert.ok(sources.includes(reader), `${recipe} must include the UI release reader`);
+    assert.equal(isBuildAffected(target, [reader]), true, target);
+    assert.equal(isBuildAffected(target, ["packages/module-host/dev/preview.mjs"]), false, target);
+  }
+  assert.equal(isBuildAffected("desktop", [reader]), true);
+});
 
 function workspaceClosure(names) {
   const packages = new Map();

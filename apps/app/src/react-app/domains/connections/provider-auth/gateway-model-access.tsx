@@ -1,8 +1,9 @@
 import { createContext, useCallback, useContext, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import { Loader2, Lock } from "lucide-react";
-import { gatewayMemberSignInMethod } from "@openwork/types/den/inference";
+import { gatewaySignInLabel } from "@/react-app/kernel/gateway-connection";
 import type { ModelOption, ModelRef } from "@/app/types";
 import { ProviderIcon } from "@/react-app/design-system/provider-icon";
+import { PublicPart } from "@/react-app/kernel/modules/public-part";
 import { denSessionUpdatedEvent, denSettingsChangedEvent } from "@/app/lib/den-session-events";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -12,14 +13,7 @@ import { markDisabledModelOptions } from "./assigned-model-options";
 
 const noDisabledProviders: readonly string[] = [];
 
-export function gatewaySignInLabel(provider: Pick<GatewayConnectProvider, "sourceProviderId">) {
-  switch (provider.sourceProviderId ? gatewayMemberSignInMethod(provider.sourceProviderId) : null) {
-    case "google": return "Sign in with Google";
-    case "microsoft": return "Sign in with Microsoft";
-    case "aws_sso": return "Sign in with AWS";
-    default: return "Sign in";
-  }
-}
+export { gatewaySignInLabel };
 
 export function gatewayProviderDisplayName(provider: Pick<GatewayConnectProvider, "name">) {
   return provider.name.split(" / ")[0]?.trim() || provider.name;
@@ -159,20 +153,22 @@ export function GatewayModelAccessProvider(props: {
                   <span className="min-w-0 truncate">Sign in to {gatewayProviderDisplayName(selection.provider)}</span>
                 </DialogTitle>
               </DialogHeader>
-              <div className="flex min-h-10 items-center justify-between gap-3 border-y border-border text-sm">
-                <span className="min-w-0 truncate font-medium text-foreground">{selection.option.title}</span>
-                {busy ? (
-                  <span role="status" className="flex shrink-0 items-center gap-1.5 text-muted-foreground">
-                    <Loader2 aria-hidden className="size-3.5 animate-spin" />
-                    Waiting for your browser
-                  </span>
-                ) : error ? null : (
-                  <span className="flex shrink-0 items-center gap-1.5 text-muted-foreground">
-                    <Lock aria-hidden className="size-3.5" strokeWidth={1.5} />
-                    Sign-in required
-                  </span>
-                )}
-              </div>
+              <PublicPart path="connections.signIn.gateway" value={{ phase: busy ? "waiting" : error ? "error" : "required" }}>
+                <div className="flex min-h-10 items-center justify-between gap-3 border-y border-border text-sm">
+                  <span className="min-w-0 truncate font-medium text-foreground">{selection.option.title}</span>
+                  {busy ? (
+                    <span role="status" className="flex shrink-0 items-center gap-1.5 text-muted-foreground">
+                      <Loader2 aria-hidden className="size-3.5 animate-spin" />
+                      Waiting for your browser
+                    </span>
+                  ) : error ? null : (
+                    <span className="flex shrink-0 items-center gap-1.5 text-muted-foreground">
+                      <Lock aria-hidden className="size-3.5" strokeWidth={1.5} />
+                      Sign-in required
+                    </span>
+                  )}
+                </div>
+              </PublicPart>
               {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
               <DialogFooter>
                 <Button variant="outline" onClick={cancel}>Cancel</Button>

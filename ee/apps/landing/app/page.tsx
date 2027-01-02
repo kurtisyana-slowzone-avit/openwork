@@ -1,30 +1,23 @@
 import { LandingHome } from "../components/landing-home";
 import { getGithubData } from "../lib/github";
-import { downloadLinkEmailEnabled, isPhoneUserAgent } from "../lib/download-link-email";
+import { isPhoneUserAgent } from "../lib/download-link-email";
+import { supportsPhoneOnboarding } from "../lib/phone-onboarding";
 import { headers } from "next/headers";
 import { StructuredData } from "../components/structured-data";
 import { faqSchema, homeFaq } from "../lib/faq";
-import { baseOpenGraph, withSocialMetadata } from "../lib/seo";
+import { homeMetadata, withSocialMetadata } from "../lib/seo";
 
 export const metadata = withSocialMetadata({
-  alternates: {
-    canonical: "/"
-  },
-  openGraph: {
-    ...baseOpenGraph,
-    title: "OpenWork — Free, open-source Claude Cowork alternative",
-    description:
-      "Free, open-source desktop AI agent app for macOS, Windows, and Linux. Any model, your own keys. Share skills and MCPs with your team.",
-    url: "https://openworklabs.com"
-  }
+  ...homeMetadata,
+  alternates: { canonical: "/" },
+  openGraph: { url: "https://openworklabs.com" }
 });
 
 const softwareApplicationSchema = {
   "@context": "https://schema.org",
   "@type": "SoftwareApplication",
   name: "OpenWork",
-  description:
-    "Free, open-source Claude Cowork alternative. Desktop app for macOS, Windows, and Linux that works with 50+ model providers and your own API keys, with shared skills and MCP servers for teams.",
+  description: homeFaq[0].answer,
   url: "https://openworklabs.com",
   applicationCategory: "BusinessApplication",
   operatingSystem: "macOS, Windows, Linux",
@@ -44,8 +37,7 @@ const softwareApplicationSchema = {
 export default async function Home() {
   const github = await getGithubData();
   const cal = process.env.NEXT_PUBLIC_CAL_URL || "/enterprise#book";
-  const isMobileVisitor = isPhoneUserAgent((await headers()).get("user-agent") ?? "");
-  const emailDownloadLink = isMobileVisitor && (await downloadLinkEmailEnabled());
+  const agent = (await headers()).get("user-agent") ?? "";
 
   return (
     <>
@@ -57,8 +49,8 @@ export default async function Home() {
         windowsDownloadHref={github.downloads.windows}
         linuxDownloadHref={github.downloads.linux}
         callHref={cal}
-        isMobileVisitor={isMobileVisitor}
-        emailDownloadLink={emailDownloadLink}
+        isMobileVisitor={isPhoneUserAgent(agent)}
+        phoneOnboardingEnabled={supportsPhoneOnboarding(agent)}
       />
     </>
   );

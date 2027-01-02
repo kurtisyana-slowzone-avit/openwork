@@ -1,5 +1,7 @@
+import { gatewayTrueFoundryModelPricingSchema, gatewayTrueFoundryOpenWorkLimitsSchema } from "@openwork/types/den/gateway";
+import { BUDGET_AUTHORITIES } from "@openwork/types/den/inference";
 import { isSupportedGatewayNpm, MICROSOFT_FOUNDRY_PROVIDER_ID } from "@openwork-ee/gateway-catalog";
-import { bedrockGuardrailSettingsError, gatewayMemberSignInMethod, gatewayModelConfigurationError } from "@openwork/types/den/inference";
+import { AWS_EXTERNAL_ID_PATTERN, bedrockGuardrailSettingsError, gatewayMemberSignInMethod, gatewayModelConfigurationError } from "@openwork/types/den/inference";
 import type {
   GatewayAwsSsoSettings,
   GatewayMemberSignInMethod,
@@ -35,6 +37,7 @@ export type DenInferenceProviderCredential = {
   kind: InferenceProviderCredentialKind;
   status: string;
   expiresAt: string | null;
+  externalId?: string;
 };
 
 export type DenInferenceProvider = {
@@ -77,6 +80,7 @@ const modelGroupSchema: z.ZodType<GatewayModelGroup> = z.object({
   status: resourceStatusSchema, modelIds: z.array(z.string()),
 });
 const credentialSetSchema: z.ZodType<GatewayCredentialSet> = z.object({
+  problem: z.enum(["key_rejected", "out_of_credit", "sign_in_required"]).optional(),
   id: z.string(), name: z.string(), credentialMode: z.enum(["org", "member"]),
   status: resourceStatusSchema, configured: z.boolean(),
   credentialStatus: z.enum(["ready", "member_auth_required", "org_credential_missing"]),
@@ -117,7 +121,10 @@ const liteLlmStatusSchema: z.ZodType<GatewayLiteLlmStatus> = z.object({
 const trueFoundryStatusSchema: z.ZodType<GatewayTrueFoundryStatus> = z.object({
   controlPlaneUrl: z.string().nullable(), gatewayBaseUrl: z.string().nullable(),
   createMissingUsers: z.boolean().catch(false), trackUsageCosts: z.boolean().catch(false), hasAdminKey: z.boolean(),
-  lastSyncedAt: z.string().nullable(), lastSyncError: z.string().nullable(),
+  budgetAuthority: z.enum(BUDGET_AUTHORITIES).default("openwork"),
+  activeOpenWorkLimits: gatewayTrueFoundryOpenWorkLimitsSchema.default({ provider: false, organization: false }),
+  pricingCoverage: z.array(gatewayTrueFoundryModelPricingSchema).optional(),
+  lastSyncedAt: z.string().nullable(), lastSyncError: z.string().nullable(), discoveryWarning: z.string().nullable().optional(),
   modelCount: z.number(),
   availableModels: z.array(z.object({ id: z.string(), name: z.string() })).catch([]),
   selectedModelIds: z.array(z.string()).nullable().catch(null),
@@ -135,7 +142,7 @@ export function isGoogleVertexNpm(npm: string | null): boolean {
 }
 
 export function getNewInferenceProviderSettings(npm: string | null): Record<string, string> {
-  return isGoogleVertexNpm(npm) ? { location: "global" } : {};
+  return isGoogleVertexNpm(npm) ? { location: "global", googleScope: "vertex-ai" } : {};
 }
 
 export function isAzureNpm(npm: string | null): boolean {
@@ -262,7 +269,7 @@ function asCredentialStatus(value: unknown): InferenceCredentialStatus {
 }
 
 function asCredentialKind(value: unknown): InferenceProviderCredentialKind | null {
-  return value === "api_key" || value === "api_key_map" || value === "aws_keys" || value === "gcp_service_account"
+  return value === "aws_assume_role" || value === "gcp_workload_identity" || value === "api_key" || value === "api_key_map" || value === "aws_keys" || value === "gcp_service_account"
     || value === "oauth_google" || value === "oauth_azure" || value === "aws_sso"
     ? value
     : null;
@@ -283,6 +290,7 @@ function asCredential(value: unknown): DenInferenceProviderCredential | null {
     kind,
     status,
     expiresAt: asString(value.expiresAt),
+    ...(typeof value.externalId === "string" ? { externalId: value.externalId } : {}),
   };
 }
 
@@ -396,6 +404,10 @@ export function getCredentialKindLabel(kind: InferenceProviderCredentialKind) {
       return "API key";
     case "api_key_map":
       return "API keys (per env)";
+    case "aws_assume_role":
+      return "Cross-account IAM role";
+    case "gcp_workload_identity":
+      return "Workload identity federation";
     case "gcp_service_account":
       return "Google service account";
     case "aws_keys":
@@ -457,8 +469,18 @@ export function filterSupportedGatewayCatalogModels<T extends { config: Record<s
 
 export type GatewayResourceWrite =
   | { resource: "model-groups"; body: GatewayModelGroupWrite | GatewayModelGroupPatch }
-  | { resource: "credential-sets"; body: GatewayCredentialSetWrite }
+  | { resource: "credential-sets"; body: GatewayCredentialSetWrite | Pick<GatewayCredentialSetWrite, "credential" | "apiKeys"> }
   | { resource: "access-grants"; body: GatewayAccessGrantWrite };
+
+export function replacementKeyRequest(input: Pick<GatewayCredentialSetWrite, "credential" | "apiKeys">): GatewayResourceWrite {
+  if (input.credential?.secret.trim()) {
+    return { resource: "credential-sets", body: { credential: { kind: input.credential.kind, secret: input.credential.secret.trim() } } };
+  }
+  if (input.apiKeys && Object.values(input.apiKeys).some(value => value.trim())) {
+    return { resource: "credential-sets", body: { apiKeys: input.apiKeys } };
+  }
+  throw new Error("Enter the new key.");
+}
 
 const savedResourceKeys = {
   "model-groups": "modelGroup",
@@ -469,6 +491,11 @@ const savedResourceKeys = {
 export function readSavedGatewayResourceId(resource: GatewayResourceWrite["resource"], payload: unknown): string | null {
   const saved = isRecord(payload) ? payload[savedResourceKeys[resource]] : null;
   return isRecord(saved) ? asString(saved.id) : null;
+}
+
+export function readIssuedAwsExternalId(payload: unknown): string | null {
+  const externalId = isRecord(payload) ? asString(payload.externalId) : null;
+  return externalId && AWS_EXTERNAL_ID_PATTERN.test(externalId) ? externalId : null;
 }
 
 export type InferenceProviderFormInput = {
@@ -483,6 +510,7 @@ export type InferenceProviderFormInput = {
   apiKey: string;
   apiKeyValues: Record<string, string>;
   serviceAccountJson: string;
+  federation?: { kind: "aws_assume_role" | "gcp_workload_identity"; target: string; externalId?: string };
   awsKeys?: AwsKeysInput;
   reuseCredentialFrom?: string | null;
   oauthClientId: string;
@@ -517,6 +545,12 @@ export function bedrockGuardrailPatch(settings: Record<string, string>, previous
   const guardrailVersion = (settings.guardrailVersion ?? "").trim();
   if (guardrailIdentifier === (previous.guardrailIdentifier ?? "") && guardrailVersion === (previous.guardrailVersion ?? "")) return undefined;
   return { guardrailIdentifier, guardrailVersion };
+}
+
+export function googleScopePatch(settings: Record<string, string>, savedScope: string): { googleScope: "vertex-ai" | "cloud-platform" } | undefined {
+  const googleScope = settings.googleScope;
+  if ((googleScope !== "vertex-ai" && googleScope !== "cloud-platform") || googleScope === savedScope) return undefined;
+  return { googleScope };
 }
 
 function trimmedSettings(settings: Record<string, string>) {
@@ -559,6 +593,11 @@ export function buildInferenceProviderRequestBody(input: InferenceProviderFormIn
     return body;
   }
 
+  if (input.federation) {
+    const { kind, target, externalId } = input.federation;
+    if (target.trim()) body.credential = { kind, secret: JSON.stringify(kind === "aws_assume_role" ? { roleArn: target.trim(), externalId } : { serviceAccountEmail: target.trim() }) };
+    return body;
+  }
   const serviceAccountJson = input.serviceAccountJson.trim();
   if (serviceAccountJson) {
     body.credential = { kind: "gcp_service_account", secret: serviceAccountJson };
@@ -681,6 +720,7 @@ export function validateInferenceProviderForm(input: {
   modelIds: string[];
   settings: Record<string, string>;
   serviceAccountJson: string;
+  federation?: { kind: "aws_assume_role" | "gcp_workload_identity"; target: string; externalId?: string };
   credentialMode: InferenceProviderCredentialMode;
   oauthClientId: string;
   oauthClientSecret: string;
@@ -741,10 +781,11 @@ export function validateInferenceProviderForm(input: {
 }
 
 export function getReusableAwsKeyProviders(
-  providers: Pick<DenInferenceProvider, "id" | "name" | "status" | "credentialMode" | "credentialStatus" | "providerConfig">[],
+  providers: Pick<DenInferenceProvider, "id" | "name" | "status" | "credentialMode" | "credentialStatus" | "providerConfig" | "credentials">[],
 ): Array<{ id: string; name: string }> {
   return providers
     .filter((provider) => provider.status === "active" && provider.credentialMode === "org" && provider.credentialStatus === "ready"
+      && provider.credentials?.filter(row => row.subject === "org" && row.status === "active" && (row.kind === "aws_keys" || row.kind === "api_key")).length === 1
       && isAmazonBedrockNpm(typeof provider.providerConfig.npm === "string" ? provider.providerConfig.npm : null))
     .map((provider) => ({ id: provider.id, name: provider.name }));
 }

@@ -1,4 +1,4 @@
-import type { UIMessage } from "ai";
+import { isToolUIPart, type UIMessage } from "ai";
 
 import { SYNTHETIC_SESSION_ERROR_MESSAGE_PREFIX } from "../../../../app/types";
 import { mergeSnapshotIntoCachedMessages } from "./message-merge";
@@ -63,6 +63,47 @@ function isSyntheticMessageId(id: string) {
   return id.startsWith(SYNTHETIC_SESSION_ERROR_MESSAGE_PREFIX);
 }
 
+function isLiveError(message: UIMessage) {
+  return message.id.startsWith(`${SYNTHETIC_SESSION_ERROR_MESSAGE_PREFIX}ses_`);
+}
+
+function belongsToTurn(error: UIMessage, user?: UIMessage) {
+  const owner = parentId(error);
+  return !owner || !user || owner === user.id;
+}
+
+function parentId(message?: UIMessage) {
+  const metadata = message?.metadata;
+  if (!metadata || typeof metadata !== "object" || !("opencode" in metadata)) return;
+  const info = metadata.opencode;
+  if (!info || typeof info !== "object" || !("parentID" in info)) return;
+  const id = info.parentID;
+  return typeof id === "string" && id ? id : undefined;
+}
+
+export function failedTurnProgress(messages: readonly UIMessage[], error: UIMessage): "tool" | "text" | undefined {
+  if (!isSyntheticMessageId(error.id)) return;
+  const failedId = error.id.slice(SYNTHETIC_SESSION_ERROR_MESSAGE_PREFIX.length);
+  const user = messages.findLastIndex(message => message.role === "user");
+  const userId = messages[user]?.id;
+  const end = messages.indexOf(error, user + 1);
+  if (!failedId || end < 0) return;
+  const replies = messages.slice(user + 1, end).filter(message => message.role === "assistant" && !isSyntheticMessageId(message.id));
+  const failed = replies.find(message => message.id === failedId);
+  const owner = parentId(error) ?? parentId(failed) ?? (failedId === userId ? userId : undefined);
+  if (owner && userId && owner !== userId) return;
+  let progress: "text" | undefined;
+  for (const reply of replies) {
+    if (reply.id !== failedId && (!owner || parentId(reply) !== owner)) continue;
+    for (const part of reply.parts) {
+      if (isToolUIPart(part)) return "tool";
+      if (part.type === "text" && part.text.trim()) progress = "text";
+    }
+    if (reply === failed) break;
+  }
+  return progress;
+}
+
 export function resolveForkBoundaryId(messages: readonly Pick<UIMessage, "id">[], messageId: string): string | null {
   const nativeId = isSyntheticMessageId(messageId)
     ? messageId.slice(SYNTHETIC_SESSION_ERROR_MESSAGE_PREFIX.length)
@@ -77,17 +118,32 @@ export function resolveForkBoundaryId(messages: readonly Pick<UIMessage, "id">[]
   return null;
 }
 
+export function latestSessionErrorMessage(messages: readonly UIMessage[]): UIMessage | undefined {
+  const lastUser = messages.findLastIndex(message => message.role === "user");
+  let live: UIMessage | undefined;
+  for (let index = messages.length - 1; index > lastUser; index--) {
+    const message = messages[index];
+    if (message?.role !== "assistant" || !isSyntheticMessageId(message.id) || !belongsToTurn(message, messages[lastUser])) continue;
+    if (!isLiveError(message)) return message;
+    live ??= message;
+  }
+  return live;
+}
+
 export function dedupeRenderedTurnErrors(messages: UIMessage[]): UIMessage[] {
-  const lastUser = messages.map((message) => message.role).lastIndexOf("user");
-  const latestHasKeyedError = messages.slice(lastUser + 1)
-    .some((message) => isSyntheticMessageId(message.id) && !message.id.startsWith(`${SYNTHETIC_SESSION_ERROR_MESSAGE_PREFIX}ses_`));
   const result: UIMessage[] = [];
+  let user: UIMessage | undefined;
   let turnError = -1;
   for (const message of messages) {
-    if (message.role === "user") turnError = -1;
+    if (message.role === "user") {
+      turnError = -1;
+      user = message;
+    }
     if (isSyntheticMessageId(message.id)) {
-      if (latestHasKeyedError && message.id.startsWith(`${SYNTHETIC_SESSION_ERROR_MESSAGE_PREFIX}ses_`)) continue;
-      if (turnError >= 0) {
+      if (!belongsToTurn(message, user)) continue;
+      const previous = result[turnError];
+      if (previous) {
+        if (isLiveError(message) && !isLiveError(previous)) continue;
         result[turnError] = message;
         continue;
       }

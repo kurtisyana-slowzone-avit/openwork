@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { workspaceOpencodeConfigCandidates } from "@openwork/paths";
 import constants from "../../../constants.json" with { type: "json" };
 import { readJsoncFile } from "./jsonc.js";
-import { appendOrganizationPrompts, OPENWORK_AGENT_PROMPT, OPENWORK_CONNECT_ROUTING_INSTRUCTION } from "./openwork-agent-prompt.js";
+import { appendOrganizationPrompts, buildOpenWorkAgentPrompt, OPENWORK_CONNECT_ROUTING_INSTRUCTION } from "./openwork-agent-prompt.js";
 
 const CONNECT_DISCOVERY_INSTRUCTION = "Org services, skills, Workflows and Automations use OpenWork Connect. Use the Code Mode catalog and search() for exact tool paths. Prefer a service's own tool; otherwise use search_capabilities then execute_capability with its returned name. Use get_skill for remote skills. Name only discovered services and skills. Use discovered remote-session tools for work requested on another computer or in the cloud.";
 
@@ -102,11 +102,11 @@ const SKILL_INSTRUCTION = "Organization skills (openwork-cloud-) are subordinate
 function automationInstruction(runtimeProvider = process.env.DEN_RUNTIME_PROVIDER) {
   return runtimeProvider === "daytona"
     ? "For recurring work in Cloud, read openwork_context with topic automations. Use createCloudAutomation only on an explicit creation request; otherwise propose the details and ask. Never use automation.propose here."
-    : "For recurring work, read openwork_context with topic automations, then use openwork_execute automation.propose for the person to review.";
+    : "For recurring work, read openwork_context with topic automations, then use openwork_execute automation.propose for the person to review and turn on.";
 }
 
-export function buildOpenWorkV2Instructions(connectReady: boolean, organizationPrompts?: string): string {
-  const prompt = OPENWORK_AGENT_PROMPT
+export function buildOpenWorkV2Instructions(connectReady: boolean, organizationPrompts?: string, officeVisualReview = false): string {
+  const prompt = buildOpenWorkAgentPrompt(officeVisualReview)
     .replace(`## Connected work\n\n${OPENWORK_CONNECT_ROUTING_INSTRUCTION}`, [
       `## OpenWork app\n\n${OPENWORK_APP_INSTRUCTION}`,
       `## Automations\n\n${automationInstruction()}`,

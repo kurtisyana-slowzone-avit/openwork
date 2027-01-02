@@ -1,9 +1,11 @@
 "use client";
 
+import { dashboardLocation } from "../../_lib/dashboard-host";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertDialog } from "@base-ui/react/alert-dialog";
+import { PublicPart } from "@openwork/ui/modules";
 import { Globe, LockKeyhole, Plus, User, Users } from "lucide-react";
 import type { GatewayProviderTestResult } from "@openwork/types/den/gateway";
 import { createAuditOperationContext, type AuditOperationContext } from "@openwork/types/den/audit";
@@ -17,15 +19,16 @@ import { DenSecretInput } from "../../_components/ui/secret-input";
 import { DenSegmented } from "../../_components/ui/segmented";
 import { DenSkeleton } from "../../_components/ui/skeleton";
 import { GatewayModelScopePicker } from "./gateway-model-scope-picker";
+import { GatewayKeyReplacement } from "./gateway-key-replacement";
 import { DenStickyActionBar } from "../../_components/ui/sticky-action-bar";
 import { DenSwitch } from "../../_components/ui/switch";
 import { getAiGatewayProvidersRoute, getNewAiGatewayProviderRoute, orgFeatureEnabled } from "../../_lib/den-org";
 import { bedrockGuardrailSettingsError, gatewayMemberSignInMethod } from "@openwork/types/den/inference";
 import { useOrgDashboard } from "../_providers/org-dashboard-provider";
 import { ConfirmDialog } from "./item-list";
-import { deleteGatewayResource, deleteInferenceProvider, saveGatewayResource, saveInferenceProvider, testInferenceProvider, useInferenceProvider, useOrgInferenceProviders } from "./inference-provider-data";
+import { deleteGatewayResource, deleteInferenceProvider, issueAwsExternalId, saveGatewayResource, saveInferenceProvider, testInferenceProvider, useInferenceProvider, useOrgInferenceProviders } from "./inference-provider-data";
 import {
-  accessFromGrants, bedrockGuardrailPatch, buildInferenceProviderRequestBody, EMPTY_AWS_SSO, filterSupportedGatewayCatalogModels, getAwsKeysError, getAwsSsoError, getMemberSignInBrand, getMemberSignInMethod, getReusableAwsKeyProviders, getNewInferenceProviderSettings, getRequiredSettingKeys, getSettingLabel,
+  accessFromGrants, bedrockGuardrailPatch, googleScopePatch, buildInferenceProviderRequestBody, EMPTY_AWS_SSO, filterSupportedGatewayCatalogModels, getAwsKeysError, getAwsSsoError, getMemberSignInBrand, getMemberSignInMethod, getReusableAwsKeyProviders, getNewInferenceProviderSettings, getRequiredSettingKeys, getSettingLabel,
   isAmazonBedrockNpm, isAwsRegion, isGoogleVertexNpm, isMicrosoftTenantId, isSupportedGatewayNpm, MEMBER_SIGN_IN_DOC_URLS, syncInferenceProviderMatrix, trimAwsSso, type AwsKeysInput, type AwsSsoInput, type InferenceProviderFormInput,
 } from "./inference-provider-request";
 import { LITELLM_PROVIDER_ID } from "./litellm-provider-data";
@@ -68,6 +71,12 @@ export function InferenceProviderEditorScreen({ inferenceProviderId, catalogProv
   const [allowAllModels, setAllowAllModels] = useState(true);
   const [settings, setSettings] = useState<Record<string, string>>({});
   const [credentialMode, setCredentialMode] = useState<"org" | "member">("org");
+  const [federated, setFederated] = useState(false);
+  const [federationTarget, setFederationTarget] = useState("");
+  const [roleExternalId, setRoleExternalId] = useState("");
+  const [externalIdError, setExternalIdError] = useState<string | null>(null);
+  const [externalIdAttempt, setExternalIdAttempt] = useState(0);
+  const [externalIdCopied, setExternalIdCopied] = useState(false);
   const [apiKey, setApiKey] = useState("");
   const [apiKeyValues, setApiKeyValues] = useState<Record<string, string>>({});
   const [serviceAccountJson, setServiceAccountJson] = useState("");
@@ -81,6 +90,7 @@ export function InferenceProviderEditorScreen({ inferenceProviderId, catalogProv
   const [rotationAcknowledged, setRotationAcknowledged] = useState(false);
   const [callbackCopied, setCallbackCopied] = useState(false);
   const [replacingKey, setReplacingKey] = useState(false);
+  const [editingSet, setEditingSet] = useState<string | null>(null);
   const [access, setAccess] = useState<ProviderAccessValue>({ allMembers: true, memberIds: [], teamIds: [] });
   const [adding, setAdding] = useState<"person" | "team" | null>(null);
   const [removingAccess, setRemovingAccess] = useState<{ type: "team" | "member"; id: string; name: string } | null>(null);
@@ -91,6 +101,12 @@ export function InferenceProviderEditorScreen({ inferenceProviderId, catalogProv
   const testedConfig = useRef<string | null>(null);
   const cancelDeleteRef = useRef<HTMLButtonElement | null>(null);
   const removalLimits = useProviderRemovalUsageLimits({ orgId, providerId: provider?.id ?? "", open: confirmDelete && Boolean(provider), providers: inferenceProviders });
+  const accessSection = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (provider && !catalogBusy && dashboardLocation().hash === "#gateway-access-heading") {
+      accessSection.current?.scrollIntoView({ block: "start" });
+    }
+  }, [provider?.id, catalogBusy]);
   const initializedProviderId = useRef<string | null>(null);
   const initializedNewProviderId = useRef<string | null>(null);
 
@@ -105,6 +121,11 @@ export function InferenceProviderEditorScreen({ inferenceProviderId, catalogProv
     setAllowAllModels(provider.modelIds !== null && provider.modelIds.length === 0);
     setSettings(provider.settings);
     setCredentialMode(provider.credentialSets[0]?.credentialMode ?? provider.credentialMode);
+    const savedCredential = provider.credentials?.find(row => row.credentialSetId === provider.credentialSets[0]?.id && row.subject === "org" && row.status === "active");
+    const savedKind = savedCredential?.kind;
+    setFederated(savedKind === "aws_assume_role" || savedKind === "gcp_workload_identity");
+    setFederationTarget("");
+    setRoleExternalId(savedCredential?.externalId ?? "");
     setOauthClientId(provider.credentialSets[0]?.oauthClientId ?? provider.oauthClientId ?? "");
     setOauthClientSecret("");
     setOauthTenantId(provider.credentialSets[0]?.oauthTenantId ?? "");
@@ -114,6 +135,7 @@ export function InferenceProviderEditorScreen({ inferenceProviderId, catalogProv
     setServiceAccountJson("");
     setAwsKeys(EMPTY_AWS_KEYS);
     setReplacingKey(false);
+    setEditingSet(null);
     setRotationAcknowledged(false);
     setCallbackCopied(false);
     setAccess(accessFromGrants(provider.accessGrants));
@@ -145,7 +167,11 @@ export function InferenceProviderEditorScreen({ inferenceProviderId, catalogProv
   const npm = detail ? getProviderNpmPackage(detail.config) : null;
   const vertex = isGoogleVertexNpm(npm);
   const bedrock = isAmazonBedrockNpm(npm);
+  const federationAvailable = (vertex || bedrock) && orgFeatureEnabled(orgContext, "gatewayCloudFederation");
+  const usingFederation = credentialMode === "org" && federated && (vertex || bedrock);
   const guardrailsEnabled = providerId === "amazon-bedrock" && orgFeatureEnabled(orgContext, "bedrockGuardrails");
+  const savedGoogleScope = provider?.settings.googleScope ?? (orgFeatureEnabled(orgContext, "vertexAiScope") ? "vertex-ai" : "cloud-platform");
+  const googleScope = settings.googleScope === "vertex-ai" || settings.googleScope === "cloud-platform" ? settings.googleScope : savedGoogleScope === "vertex-ai" ? "vertex-ai" : "cloud-platform";
   const reusableKeyProviders = !inferenceProviderId && bedrock ? getReusableAwsKeyProviders(inferenceProviders) : [];
   const reuseSource = reusableKeyProviders.find((entry) => entry.id === reuseKeysFrom) ?? null;
   const envNames = detail ? getProviderEnvNames(detail.config) : [];
@@ -160,6 +186,10 @@ export function InferenceProviderEditorScreen({ inferenceProviderId, catalogProv
       || (signInMethod === "aws_sso" && JSON.stringify(trimAwsSso(awsSso)) !== JSON.stringify(configuredSet.awsSso ?? EMPTY_AWS_SSO))))
   ));
   const keySaved = Boolean(configuredSet?.configured && configuredSet.credentialMode === credentialMode);
+  const separateKeys = provider && orgFeatureEnabled(orgContext, "modelCredentialHealth") && credentialMode === "org"
+    ? provider.credentialSets.filter(set => set.credentialMode === "org" && set.status === "active" && set.configured
+      && provider.credentials?.some(item => item.credentialSetId === set.id && item.kind === "api_key" && item.status === "active" && item.subject === "org"))
+    : [];
   const displayName = detail?.name ?? provider?.name ?? "provider";
   const models = useMemo(() => detail ? sortModelsNewestFirst(filterSupportedGatewayCatalogModels(detail.config, detail.models)) : [], [detail]);
   const modelIds = useMemo(() => {
@@ -170,8 +200,20 @@ export function InferenceProviderEditorScreen({ inferenceProviderId, catalogProv
     name, providerId, modelIds: allowAllModels ? [] : modelIds, credentialMode, status: "active",
     settings, envNames, apiKey, apiKeyValues, serviceAccountJson, oauthClientId, oauthClientSecret, access,
     ...(signInMethod === "microsoft" ? { oauthTenantId } : {}), ...(signInMethod === "aws_sso" ? { awsSso } : {}),
+    ...(usingFederation ? { federation: bedrock ? { kind: "aws_assume_role" as const, target: federationTarget, externalId: roleExternalId } : { kind: "gcp_workload_identity" as const, target: federationTarget } } : {}),
     ...(bedrock ? { awsKeys, reuseCredentialFrom: reuseSource?.id ?? null } : {}),
   };
+  const needsExternalId = usingFederation && bedrock && !roleExternalId;
+  useEffect(() => {
+    if (!needsExternalId) return;
+    let cancelled = false;
+    setExternalIdError(null);
+    issueAwsExternalId()
+      .then((externalId) => { if (!cancelled) setRoleExternalId(externalId); })
+      .catch((cause) => { if (!cancelled) setExternalIdError(cause instanceof Error ? cause.message : "Could not create an external ID."); });
+    return () => { cancelled = true; };
+  }, [needsExternalId, externalIdAttempt]);
+
   const testRequired = !provider && credentialMode === "org";
   const testModelId = pickTestModel(models, allowAllModels ? null : modelIds);
   const configFingerprint = JSON.stringify(formInput);
@@ -189,6 +231,7 @@ export function InferenceProviderEditorScreen({ inferenceProviderId, catalogProv
   };
 
   function changeCredentialMode(mode: "org" | "member") {
+    setEditingSet(null);
     setCredentialMode(mode);
     setOauthClientSecret("");
     setApiKey("");
@@ -219,10 +262,18 @@ export function InferenceProviderEditorScreen({ inferenceProviderId, catalogProv
     if (bedrock && !isAwsRegion(settings.region?.trim() ?? "")) return "Enter an AWS region code such as us-east-1.";
     const guardrailError = guardrailsEnabled ? bedrockGuardrailSettingsError(providerId, settings) : null;
     if (guardrailError) return guardrailError;
+    if (usingFederation) {
+      const savedKind = provider?.credentials?.find(row => row.credentialSetId === configuredSet?.id && row.subject === "org" && row.status === "active")?.kind;
+      if (!federationTarget.trim() && savedKind !== formInput.federation?.kind) return bedrock ? "Enter the role ARN." : "Enter the service account email.";
+      if (needsExternalId) return externalIdError ? "Retry creating the external ID first." : "Wait for the external ID to appear.";
+      return null;
+    }
+    if (credentialMode === "org" && !hasSharedKey() && provider?.credentials?.some(row => row.credentialSetId === configuredSet?.id && row.status === "active" && (row.kind === "aws_assume_role" || row.kind === "gcp_workload_identity"))) return "Enter a replacement credential.";
     return bedrock && !reuseSource ? getAwsKeysError(awsKeys) : null;
   }
 
   function hasSharedKey() {
+    if (usingFederation) return Boolean(federationTarget.trim());
     return vertex ? Boolean(serviceAccountJson.trim()) : bedrock ? Boolean(reuseSource || (awsKeys.accessKeyId.trim() && awsKeys.secretAccessKey.trim())) : envNames.length > 1 ? Object.values(apiKeyValues).some((value) => value.trim()) : Boolean(apiKey.trim());
   }
 
@@ -251,6 +302,7 @@ export function InferenceProviderEditorScreen({ inferenceProviderId, catalogProv
   }
 
   async function save() {
+    if (editingSet) return;
     setSaveError(null);
     if (testRequired && !testPassed) return setSaveError(`Test ${displayName} before adding it.`);
     if (invalidatesCredentials && !rotationAcknowledged) return setSaveError("Confirm that members will need to reconnect before saving this change.");
@@ -277,7 +329,7 @@ export function InferenceProviderEditorScreen({ inferenceProviderId, catalogProv
         if (!provider) {
           await saveInferenceProvider({ inferenceProviderId: null, body: buildInferenceProviderRequestBody({ ...formInput, name: name.trim() || displayName }), auditContext });
         } else {
-          await saveInferenceProvider({ inferenceProviderId: provider.id, body: { name: name.trim() || provider.name, modelIds: allowAllModels ? [] : modelIds, status: "active", settings: bedrockGuardrailPatch(settings, provider.settings, guardrailsEnabled) }, auditContext });
+          await saveInferenceProvider({ inferenceProviderId: provider.id, body: { name: name.trim() || provider.name, modelIds: allowAllModels ? [] : modelIds, status: "active", settings: vertex && googleScopePatch(settings, savedGoogleScope) ? { ...bedrockGuardrailPatch(settings, provider.settings, guardrailsEnabled), ...googleScopePatch(settings, savedGoogleScope) } : bedrockGuardrailPatch(settings, provider.settings, guardrailsEnabled) }, auditContext });
           await syncAccessAndCredential(auditContext);
           await reload();
         }
@@ -287,6 +339,21 @@ export function InferenceProviderEditorScreen({ inferenceProviderId, catalogProv
     } catch (cause) {
       if (provider) await reload().catch(() => {});
       setSaveError(cause instanceof Error ? cause.message : "Could not save the provider.");
+    } finally { setSaving(false); }
+  }
+
+  async function changePersistentReasoning(value: "enabled" | "disabled") {
+    if (!provider || saving || provider.providerId !== "openai") return;
+    setSaveError(null);
+    setSaving(true);
+    try {
+      await runReauthableAction("save-inference-provider", async () => {
+        await saveInferenceProvider({ inferenceProviderId: provider.id, body: { settings: { persistentReasoning: value } },
+          auditContext: createAuditOperationContext() });
+        await reload();
+      });
+    } catch (cause) {
+      setSaveError(cause instanceof Error ? cause.message : "Could not update Persistent reasoning.");
     } finally { setSaving(false); }
   }
 
@@ -311,11 +378,23 @@ export function InferenceProviderEditorScreen({ inferenceProviderId, catalogProv
   if (inferenceProviderId && !provider) {
     return (
       <div className={embedded ? undefined : "mx-auto max-w-[860px] px-6 py-6"}>
-        <Link href={getAiGatewayProvidersRoute(orgSlug)} className="text-[12px] text-gray-500 hover:text-gray-900">Back to AI Providers</Link>
-        {busy ? <div className="mt-3 flex flex-col gap-3" aria-busy="true" aria-label="Loading provider" data-testid="gateway-provider-loading">
-          <DenSkeleton className="mb-2 h-7 w-48" />
-          {[0, 1, 2].map((index) => <div key={index} className={CARD}><DenSkeleton className="h-4 w-24" /><DenSkeleton className="mt-3 h-8 w-full" /><DenSkeleton className="mt-3 h-8 w-full" /></div>)}
-        </div> : <DenNotice className="mt-4" tone="error" message={error ? "Could not load this provider. Retry or return to AI Providers." : "Provider not found. Return to AI Providers."} action={<DenButton size="sm" variant="secondary" onClick={() => void reload()}>Retry</DenButton>} />}
+        <PublicPart path="dashboard.gateway.editor.back" value={{ label: "Back to AI Providers" }}>
+          {({ label }) => <Link href={getAiGatewayProvidersRoute(orgSlug)} className="text-[12px] text-gray-500 hover:text-gray-900">{label}</Link>}
+        </PublicPart>
+        {busy ? (
+          <PublicPart path="dashboard.gateway.editor.loading" value={{ label: "Loading provider" }}>
+            {({ label }) => (
+              <div className="mt-3 flex flex-col gap-3" aria-busy="true" aria-label={label} data-testid="gateway-provider-loading">
+                <DenSkeleton className="mb-2 h-7 w-48" />
+                {[0, 1, 2].map((index) => <div key={index} className={CARD}><DenSkeleton className="h-4 w-24" /><DenSkeleton className="mt-3 h-8 w-full" /><DenSkeleton className="mt-3 h-8 w-full" /></div>)}
+              </div>
+            )}
+          </PublicPart>
+        ) : <DenNotice className="mt-4" tone="error" message={error ? "Could not load this provider. Retry or return to AI Providers." : "Provider not found. Return to AI Providers."} action={
+          <PublicPart path="dashboard.gateway.editor.retry" value={{ label: "Retry" }}>
+            {({ label }) => <DenButton size="sm" variant="secondary" onClick={() => void reload()}>{label}</DenButton>}
+          </PublicPart>
+        } />}
       </div>
     );
   }
@@ -325,30 +404,59 @@ export function InferenceProviderEditorScreen({ inferenceProviderId, catalogProv
 
   const teams = orgContext?.teams ?? [];
   const members = orgContext?.members ?? [];
+  const focused = orgFeatureEnabled(orgContext, "onboardingImprovement");
+  const selectedTeams = teams.filter((team) => access.teamIds.includes(team.id));
+  const includedIds = new Set([...access.memberIds, ...selectedTeams.flatMap((team) => team.memberIds)]);
+  const included = members.filter((member) => access.allMembers || includedIds.has(member.id));
   const teamOptions = teams.filter((team) => !access.teamIds.includes(team.id)).map((team) => ({ value: team.id, label: team.name, description: `${team.memberIds.length} ${team.memberIds.length === 1 ? "member" : "members"}` }));
   const memberOptions = members.filter((member) => !access.memberIds.includes(member.id)).map((member) => ({ value: member.id, label: member.user.name, description: member.user.email }));
+  const retryModels = (
+    <PublicPart path="dashboard.gateway.models.retry" value={{ label: "Retry" }}>
+      {({ label }) => (
+        <DenButton size="sm" variant="secondary" data-testid="gateway-models-retry" onClick={() => { setSaveError(null); setCatalogAttempt((current) => current + 1); }}>
+          {label}
+        </DenButton>
+      )}
+    </PublicPart>
+  );
 
   return (
     <div className={embedded ? "pb-28" : "mx-auto max-w-[860px] px-6 py-6 pb-28"}>
       <nav className="text-[12px] text-gray-500" aria-label="Breadcrumb">
-        <Link href={getAiGatewayProvidersRoute(orgSlug)} className="hover:text-gray-900">AI Providers</Link>
-        {!provider ? <><span className="mx-1.5 text-[var(--dls-text-secondary)]">/</span><Link href={getNewAiGatewayProviderRoute(orgSlug)} className="hover:text-gray-900">Add a provider</Link></> : null}
+        <PublicPart path="dashboard.gateway.editor.providers" value={{ label: "AI Providers" }}>
+          {({ label }) => <Link href={getAiGatewayProvidersRoute(orgSlug)} className="hover:text-gray-900">{label}</Link>}
+        </PublicPart>
+        {!provider ? <>
+          <span className="mx-1.5 text-[var(--dls-text-secondary)]">/</span>
+          <PublicPart path="dashboard.gateway.editor.catalog" value={{ label: "Add a provider" }}>
+            {({ label }) => <Link href={getNewAiGatewayProviderRoute(orgSlug)} className="hover:text-gray-900">{label}</Link>}
+          </PublicPart>
+        </> : null}
         <span className="mx-1.5 text-[var(--dls-text-secondary)]">/</span><span className="text-gray-900">{displayName}</span>
       </nav>
       <div className="mt-3 flex items-center gap-3">
         <DenBrandMark name={displayName} simpleIconSlug={getProviderIconSlug(providerId)} serviceUrl={detail?.doc ?? (provider ? getProviderDocUrl(provider.providerConfig) : null)} className="h-8 w-8 rounded-[8px]" imageClassName="h-4 w-4" />
-        <DenInlineEditableTitle as={Heading} className="text-[20px] font-medium tracking-[-0.02em] text-gray-900" testId="gateway-provider-title"
-          prefix={provider ? null : "Add "} value={name} onChange={setName} placeholder={provider?.name ?? displayName} />
+        <PublicPart path="dashboard.gateway.editor.name" value={{}}>
+          <DenInlineEditableTitle as={Heading} className="text-[20px] font-medium tracking-[-0.02em] text-gray-900" testId="gateway-provider-title"
+            prefix={provider ? null : "Add "} value={name} onChange={setName} placeholder={provider?.name ?? displayName} />
+        </PublicPart>
       </div>
       {saveError ? <DenNotice tone="error" message={saveError} className="mt-4" /> : null}
       {provider?.catalogWarning ? <DenNotice tone="warning" message={provider.catalogWarning} className="mt-4" /> : null}
 
       <section className={`${CARD} mt-5`} aria-labelledby="gateway-key-heading">
-        <h2 id="gateway-key-heading" className={CARD_TITLE}>Key</h2>
-        <DenSegmented<"org" | "member"> className="mt-3" aria-label="Credential mode" value={credentialMode} options={[
+        <PublicPart path="dashboard.gateway.editor.credentials.heading" value={{ label: "Key" }}>
+          {({ label }) => <h2 id="gateway-key-heading" className={CARD_TITLE}>{label}</h2>}
+        </PublicPart>
+        <DenSegmented<"org" | "member" | "federated"> className="mt-3" aria-label="Credential mode" value={usingFederation ? "federated" : credentialMode} options={[
           { value: "org", label: "Shared API key" },
           { value: "member", label: "Each member signs in", disabled: !memberSignInSupported },
-        ]} onChange={changeCredentialMode} />
+          ...(federationAvailable || usingFederation ? [{ value: "federated" as const, label: bedrock ? "Cross-account role" : "Workload identity" }] : []),
+        ]} onChange={(mode) => {
+          setFederated(mode === "federated");
+          setFederationTarget("");
+          changeCredentialMode(mode === "federated" ? "org" : mode);
+        }} />
         {!memberSignInSupported ? <p className="mt-3 flex items-center gap-2 text-sm text-[var(--dls-text-secondary)]" data-testid="gateway-member-sign-in-locked"><LockKeyhole aria-hidden="true" className="size-4" strokeWidth={1.5} />{offeredSignInMethod ? `${getMemberSignInBrand(offeredSignInMethod)} sign-in isn't turned on for your organization yet. Ask an OpenWork platform admin to turn it on.` : "People can't sign in to this provider with their own account."}</p> : null}
         {getRequiredSettingKeys(npm, providerId).map((key) => (
           <label key={key} className={LABEL}>
@@ -357,6 +465,30 @@ export function InferenceProviderEditorScreen({ inferenceProviderId, catalogProv
               onChange={(event) => setSettings((current) => ({ ...current, [key]: key === "resourceName" ? normalizeAzureResourceNameInput(event.target.value) : event.target.value }))} />
           </label>
         ))}
+        {provider?.providerId === "openai" ? <PublicPart path="dashboard.gateway.editor.credentials.persistent" value={{}}>
+          <div className="mt-4">
+            <p className="text-[12px] font-medium text-gray-700">Persistent reasoning</p>
+            <p className="mt-1.5 text-xs text-[var(--dls-text-secondary)]">
+              Members with GPT-6.3 Astra access can choose Persistent for up to 24 hours per message. This can increase costs.
+              Requires an organization key with OpenAI Persistent reasoning access. Changes apply immediately and leave extension assignments intact.
+            </p>
+            <DenButton className="mt-2" size="sm" variant="secondary" disabled={saving || busy} data-testid="gateway-persistent"
+              onClick={() => void changePersistentReasoning(provider.settings.persistentReasoning === "enabled" ? "disabled" : "enabled")}>
+              {provider.settings.persistentReasoning === "enabled" ? "Disable Persistent" : "Allow Persistent"}
+            </DenButton>
+          </div>
+        </PublicPart> : null}
+        {vertex ? <div className="mt-4" data-testid="gateway-google-scope">
+          <p className="text-[12px] font-medium text-gray-700">Google access</p>
+          <DenSegmented<"vertex-ai" | "cloud-platform"> className="mt-1.5" aria-label="Google access scope" value={googleScope} options={[
+            { value: "vertex-ai", label: "Vertex AI only" },
+            { value: "cloud-platform", label: "Google Cloud (legacy)" },
+          ]} onChange={(value) => setSettings((current) => ({ ...current, googleScope: value }))} />
+          <p className="mt-2 text-xs text-[var(--dls-text-secondary)]">
+            {googleScope === "vertex-ai" ? "Asks Google for Vertex AI access only. Gemini token counting is not available." : "Asks Google for the broader Google Cloud access. Keep it if you need Gemini token counting."}
+            {provider && credentialMode === "member" && googleScope !== savedGoogleScope ? " Members who signed in with Google connect again after you save." : ""}
+          </p>
+        </div> : null}
         {guardrailsEnabled ? <div className="mt-4 border-t border-[var(--dls-border)] pt-3" data-testid="gateway-bedrock-guardrails">
           <h3 className="text-sm font-medium">Bedrock guardrail</h3>
           <label className={LABEL}>Guardrail ID or ARN
@@ -381,7 +513,9 @@ export function InferenceProviderEditorScreen({ inferenceProviderId, catalogProv
                   onChange={(event) => { const value = event.target.value; setAwsSso((current) => ({ ...current, [field.key]: value })); setRotationAcknowledged(false); }} />
               </label>
             ))}
-            <Link href={MEMBER_SIGN_IN_DOC_URLS.aws_sso} target="_blank" rel="noopener noreferrer" className={buttonVariants({ variant: "secondary", size: "sm", className: "mt-3 w-fit" })}>Read setup instructions</Link>
+            <PublicPart path="dashboard.gateway.editor.credentials.instructions" value={{ label: "Read setup instructions" }}>
+              {({ label }) => <Link href={MEMBER_SIGN_IN_DOC_URLS.aws_sso} target="_blank" rel="noopener noreferrer" className={buttonVariants({ variant: "secondary", size: "sm", className: "mt-3 w-fit" })}>{label}</Link>}
+            </PublicPart>
           </>
         ) : credentialMode === "member" ? (
           <>
@@ -399,7 +533,33 @@ export function InferenceProviderEditorScreen({ inferenceProviderId, catalogProv
             {signInMethod === "microsoft" ? <label className={LABEL}>Directory (tenant) ID<DenInput className={`mt-1.5 ${MONO_INPUT}`} data-testid="gateway-oauth-tenant-id" value={oauthTenantId} autoComplete="off" placeholder="00000000-0000-0000-0000-000000000000" onChange={(event) => { setOauthTenantId(event.target.value); setRotationAcknowledged(false); }} /></label> : null}
             <label className={LABEL}>{signInMethod === "microsoft" ? "Application (client) ID" : "OAuth client ID"}<DenInput className={`mt-1.5 ${MONO_INPUT}`} data-testid="gateway-oauth-client-id" value={oauthClientId} autoComplete="off" onChange={(event) => { setOauthClientId(event.target.value); setRotationAcknowledged(false); }} /></label>
             <label className={LABEL}>{signInMethod === "microsoft" ? "Client secret" : "OAuth client secret"} {configuredSet?.hasOauthClientSecret ? "(configured)" : ""}<DenSecretInput className={`mt-1.5 ${MONO_INPUT}`} data-testid="gateway-oauth-client-secret" value={oauthClientSecret} autoComplete="new-password" onChange={(value) => { setOauthClientSecret(value); setRotationAcknowledged(false); }} saved={configuredSet?.hasOauthClientSecret === true} replaceTestId="gateway-oauth-client-secret-replace" /></label>
-            <Link href={MEMBER_SIGN_IN_DOC_URLS[signInMethod ?? "google"]} target="_blank" rel="noopener noreferrer" className={buttonVariants({ variant: "secondary", size: "sm", className: "mt-3 w-fit" })}>Read setup instructions</Link>
+            <PublicPart path="dashboard.gateway.editor.credentials.instructions" value={{ label: "Read setup instructions" }}>
+              {({ label }) => <Link href={MEMBER_SIGN_IN_DOC_URLS[signInMethod ?? "google"]} target="_blank" rel="noopener noreferrer" className={buttonVariants({ variant: "secondary", size: "sm", className: "mt-3 w-fit" })}>{label}</Link>}
+            </PublicPart>
+          </>
+        ) : usingFederation ? (
+          <>
+            {needsExternalId ? externalIdError
+              ? <DenNotice tone="error" presentation="inline" message={externalIdError} className="mt-3" action={
+                <PublicPart path="dashboard.gateway.editor.credentials.retry" value={{ label: "Retry" }}>
+                  {({ label }) => <DenButton size="sm" variant="secondary" onClick={() => setExternalIdAttempt((attempt) => attempt + 1)}>{label}</DenButton>}
+                </PublicPart>
+              } />
+              : <p className="mt-3 text-sm">Creating the external ID…</p> : null}
+            {bedrock && roleExternalId ? <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
+              <span>Required external ID</span>
+              <code data-testid="gateway-role-external-id" className="break-all">{roleExternalId}</code>
+              <DenButton variant="secondary" size="sm" onClick={() => {
+                if (!navigator.clipboard) { setSaveError("Clipboard access is unavailable. Select and copy the external ID manually."); return; }
+                void navigator.clipboard.writeText(roleExternalId).then(() => setExternalIdCopied(true)).catch(() => setSaveError("Could not copy the external ID. Select and copy it manually."));
+              }}>{externalIdCopied ? "External ID copied" : "Copy external ID"}</DenButton>
+            </div> : null}
+            <label className={LABEL}>{bedrock ? "Role ARN" : "Federated service account email"}
+              <DenInput data-testid="gateway-federated-target" className={`mt-1.5 ${MONO_INPUT}`} value={federationTarget} onChange={event => setFederationTarget(event.target.value)} placeholder={provider?.credentials?.some(row => row.credentialSetId === configuredSet?.id && row.kind === formInput.federation?.kind && row.status === "active") ? "Enter a replacement to change the saved target" : bedrock ? "arn:aws:iam::123456789012:role/BedrockInference" : "inference@project.iam.gserviceaccount.com"} />
+            </label>
+            <PublicPart path="dashboard.gateway.editor.credentials.instructions" value={{ label: "Federation setup instructions" }}>
+              {({ label }) => <Link href={MEMBER_SIGN_IN_DOC_URLS[bedrock ? "aws_sso" : "google"]} target="_blank" rel="noopener noreferrer" className="mt-2 inline-block text-sm underline">{label}</Link>}
+            </PublicPart>
           </>
         ) : vertex ? (
           <label className={LABEL}>Service account JSON<DenSecretInput multiline className={`mt-1.5 ${MONO_INPUT}`} data-testid="gateway-service-account" value={serviceAccountJson} onChange={setServiceAccountJson} saved={configuredSet?.configured === true} placeholder="Paste the key file" replaceTestId="gateway-service-account-replace" /></label>
@@ -428,6 +588,12 @@ export function InferenceProviderEditorScreen({ inferenceProviderId, catalogProv
           envNames.map((envName) => (
             <label key={envName} className={LABEL}>{envName}<DenSecretInput className={`mt-1.5 ${MONO_INPUT}`} autoComplete="new-password" value={apiKeyValues[envName] ?? ""} onChange={(value) => setApiKeyValues((current) => ({ ...current, [envName]: value }))} /></label>
           ))
+        ) : provider && separateKeys.length && separateKeys.some(set => set.id === configuredSet?.id) ? (
+          separateKeys.map(set => <PublicPart key={set.id} path="dashboard.gateway.editor.credentials.shared" value={{ named: separateKeys.length > 1 }}>
+            <GatewayKeyReplacement providerId={provider.id} set={set} reload={reload} named={separateKeys.length > 1}
+              onEditingChange={editing => setEditingSet(editing ? set.id : null)}
+              disabled={saving || busy || (editingSet !== null && editingSet !== set.id)} />
+          </PublicPart>)
         ) : (
           <label className={LABEL}>
             API key
@@ -439,12 +605,14 @@ export function InferenceProviderEditorScreen({ inferenceProviderId, catalogProv
         )}
       </section>
 
-      <section className={`${CARD} mt-3`} aria-labelledby="gateway-access-heading">
-        <h2 id="gateway-access-heading" className={CARD_TITLE}>Who can use it</h2>
+      <section className={`${CARD} mt-3 scroll-mt-20`} aria-labelledby="gateway-access-heading" ref={accessSection}>
+        <PublicPart path="dashboard.gateway.editor.access.heading" value={{}}>
+          <h2 id="gateway-access-heading" className={CARD_TITLE}>{focused ? `Who can use ${displayName}?` : "Who can use it"}</h2>
+        </PublicPart>
         <div className="mt-3 flex items-center gap-3">
           <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-gray-100 text-gray-500"><Globe className="h-4 w-4" aria-hidden="true" /></span>
           <span className="min-w-0 flex-1">
-            <span className="block text-[13px] font-medium text-gray-900">Everyone in the organization</span>
+            <span className="block text-[13px] font-medium text-gray-900">{focused && orgContext ? `Everyone at ${orgContext.organization.name}` : "Everyone in the organization"}</span>
             <span className="block text-[12px] text-gray-500">{access.allMembers ? "All organization members can use these models." : "Only people and teams you add below can use these models."}</span>
           </span>
           <DenSwitch checked={access.allMembers} aria-label="Everyone in the organization" data-testid="gateway-access-all-members"
@@ -496,6 +664,13 @@ export function InferenceProviderEditorScreen({ inferenceProviderId, catalogProv
             </div>
           ) : null}
         </div>
+        {focused && !access.allMembers ? (
+          <div className="mt-3 border-t border-border pt-3 text-xs text-muted-foreground" aria-live="polite" data-testid="gateway-effective-access">
+            {included.length ? <><p className="font-medium text-foreground">{included.length} {included.length === 1 ? "person" : "people"} will have access</p>
+              <p className="mt-1">{included.map((member) => member.user.name || member.user.email).join(", ")}</p></> : <p>No one selected. Add a person or team to give them access.</p>}
+            {selectedTeams.length ? <p className="mt-1">New members of selected teams get access automatically.</p> : null}
+          </div>
+        ) : null}
       </section>
 
       <ConfirmDialog
@@ -514,9 +689,11 @@ export function InferenceProviderEditorScreen({ inferenceProviderId, catalogProv
       />
 
       <section className={`${CARD} mt-3`} aria-labelledby="gateway-models-heading" aria-busy={catalogBusy}>
-        <h2 id="gateway-models-heading" className={CARD_TITLE}>Models</h2>
-        {catalogError ? <div data-testid="gateway-models-error"><DenNotice tone="error" presentation="inline" message={catalogError} className="mt-3" action={<DenButton size="sm" variant="secondary" data-testid="gateway-models-retry" onClick={() => { setSaveError(null); setCatalogAttempt((current) => current + 1); }}>Retry</DenButton>} /></div> : null}
-        {!catalogBusy && !catalogError && detail && !models.length ? <div data-testid="gateway-models-empty"><DenNotice tone="neutral" presentation="inline" message="No models are available in this provider's catalog." className="mt-3" action={<DenButton size="sm" variant="secondary" data-testid="gateway-models-retry" onClick={() => { setSaveError(null); setCatalogAttempt((current) => current + 1); }}>Retry</DenButton>} /></div> : null}
+        <PublicPart path="dashboard.gateway.models.heading" value={{ label: "Models" }}>
+          {({ label }) => <h2 id="gateway-models-heading" className={CARD_TITLE}>{label}</h2>}
+        </PublicPart>
+        {catalogError ? <div data-testid="gateway-models-error"><DenNotice tone="error" presentation="inline" message={catalogError} className="mt-3" action={retryModels} /></div> : null}
+        {!catalogBusy && !catalogError && detail && !models.length ? <div data-testid="gateway-models-empty"><DenNotice tone="neutral" presentation="inline" message="No models are available in this provider's catalog." className="mt-3" action={retryModels} /></div> : null}
         <GatewayModelScopePicker allLabel={`All ${displayName} models`} allowAll={allowAllModels} onAllowAll={() => setAllowAllModels(true)}
           onPick={() => { setAllowAllModels(false); if (!provider) setModelIds([]); }}
           models={scopeModels} selected={modelIds} onSelectedChange={setModelIds} loading={catalogBusy} unavailable={Boolean(catalogError)}
@@ -530,7 +707,11 @@ export function InferenceProviderEditorScreen({ inferenceProviderId, catalogProv
         </div>
       ) : null}
 
-      <DenStickyActionBar summary={<span>{allowAllModels ? `All ${displayName} models` : `${modelIds.length} models`} · {access.allMembers ? "everyone" : `${access.teamIds.length + access.memberIds.length} teams or people`}{provider?.updatedAt ? ` · saved ${formatProviderTimestamp(provider.updatedAt)}` : ""}</span>}>
+      <DenStickyActionBar summary={
+        <PublicPart path="dashboard.gateway.editor.summary" value={{}}>
+          <span>{allowAllModels ? `All ${displayName} models` : `${modelIds.length} ${modelIds.length === 1 ? "model" : "models"}`} · {access.allMembers ? "everyone" : `${access.teamIds.length + access.memberIds.length} teams or people`}{provider?.updatedAt ? ` · saved ${formatProviderTimestamp(provider.updatedAt)}` : ""}</span>
+        </PublicPart>
+      }>
         {provider ? (
           <AlertDialog.Root open={confirmDelete && !reauthDialogOpen} onOpenChange={(open) => { if (saving) return; setConfirmDelete(open); if (open) setSaveError(null); else removalLimits.reset(); }}>
             <AlertDialog.Trigger disabled={saving} className={buttonVariants({ variant: "secondary" })} data-testid="gateway-provider-remove">Remove</AlertDialog.Trigger>
@@ -554,7 +735,9 @@ export function InferenceProviderEditorScreen({ inferenceProviderId, catalogProv
         {testRequired && !testPassed ? (
           <DenButton data-testid="gateway-provider-test" loading={providerTest?.state === "running"} disabled={catalogBusy || saving} onClick={() => void testProvider()}>{`Test ${displayName}`}</DenButton>
         ) : (
-          <DenButton data-testid="gateway-provider-save" loading={saving} onClick={() => void save()}>{provider ? "Save changes" : `Add ${displayName}`}</DenButton>
+          <PublicPart path="dashboard.gateway.editor.save" value={{ saving, disabled: Boolean(editingSet) || saving }}>
+            <DenButton data-testid="gateway-provider-save" disabled={Boolean(editingSet)} loading={saving} onClick={() => void save()}>{provider ? "Save changes" : `Add ${displayName}`}</DenButton>
+          </PublicPart>
         )}
       </DenStickyActionBar>
     </div>

@@ -1,5 +1,5 @@
 import type { DesktopUpdateMode } from "@openwork/types/den/desktop-policies";
-import type { BillingPlanTier } from "@openwork/types/den/billing-plans";
+import { isBillingPlanTier, type BillingPlanTier } from "@openwork/types/den/billing-plans";
 import { parseDeploymentCapabilities, type DeploymentCapabilities } from "@openwork/types/den/deployment-capabilities";
 import { mapFeatures, type FeatureMap } from "@openwork/features";
 import { BUILT_IN_ROLES } from "./role-catalog";
@@ -319,11 +319,13 @@ export type DenOrgCapabilities = {
   auditLogs: boolean;
   installLinks: boolean;
   mcpConnections: boolean;
+  personalDrive?: boolean;
   appMcpServers?: boolean;
   workflows: boolean;
   openworkWeb: boolean;
   cloud: boolean;
   workbot?: boolean;
+  enterpriseByCard?: boolean;
 };
 
 export type DenOrganizationMetadata = {
@@ -694,6 +696,10 @@ export function getAnalyticsRoute(orgSlug?: string | null): string {
   return `${getOrgDashboardRoute(orgSlug)}/analytics`;
 }
 
+export function getConnectedAppsRoute(): string {
+  return `${getOrgDashboardRoute()}/connected-apps`;
+}
+
 export function getMyUsageRoute(orgSlug?: string | null): string {
   return `${getOrgDashboardRoute(orgSlug)}/my-usage`;
 }
@@ -768,6 +774,11 @@ export function getLibraryLlmProviderRoute(orgSlug: string | null | undefined, p
 
 export function getLlmProvidersRoute(orgSlug?: string | null): string {
   return getCustomLlmProvidersRoute(orgSlug);
+}
+
+export function computerSettingsRoute(context: DenOrgContext | null | undefined, access: DenOrgAccessFlags) {
+  if (!context || !access.canViewComputers || !access.canViewSettings || !orgFeatureEnabled(context, "computers") || !orgFeatureEnabled(context, "orgSettingsNavigation")) return undefined;
+  return `${getComputersRoute(context.organization.slug)}?tab=settings`;
 }
 
 export function getComputersRoute(orgSlug?: string | null): string {
@@ -941,6 +952,10 @@ export function readConfigTab(value: string | null | undefined): ConfigTab {
 export function getConfigRoute(orgSlug?: string | null, tab?: ConfigTab): string {
   const base = `${getOrgDashboardRoute(orgSlug)}/config`;
   return tab && tab !== "overview" ? `${base}?tab=${tab}` : base;
+}
+
+export function getCapabilitiesRoute(orgSlug?: string | null): string {
+  return `${getOrgDashboardRoute(orgSlug)}/capabilities`;
 }
 
 export function getConfigChangeRequestRoute(orgSlug: string | null | undefined, changeRequestId: string): string {
@@ -1122,7 +1137,7 @@ export function parseOrgListPayload(payload: unknown): {
         orgMemberId,
         membershipId,
         memberCount: typeof entry.memberCount === "number" ? entry.memberCount : 0,
-        planTier: entry.planTier === "free" || entry.planTier === "team" || entry.planTier === "enterprise" ? entry.planTier : null,
+        planTier: isBillingPlanTier(entry.planTier) ? entry.planTier : null,
         isSandbox: asBoolean(entry.isSandbox),
         createdAt: asIsoString(entry.createdAt),
         updatedAt: asIsoString(entry.updatedAt),
@@ -1347,11 +1362,13 @@ function parseOrgCapabilities(value: unknown): DenOrgCapabilities {
     auditLogs: value.auditLogs === true,
     installLinks: value.installLinks === true,
     mcpConnections: value.mcpConnections === true,
+    personalDrive: value.personalDrive === true,
     appMcpServers: value.appMcpServers === true,
     workflows: value.workflows !== false,
     openworkWeb: value.openworkWeb === true,
     cloud: value.cloud === true,
     workbot: value.workbot === true,
+    enterpriseByCard: value.enterpriseByCard === true,
   };
 }
 

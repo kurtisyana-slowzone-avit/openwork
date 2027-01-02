@@ -1,3 +1,4 @@
+import { t } from "@/i18n";
 import { isDesktopRuntime } from "@/app/lib/runtime-env";
 import type { PlatformCapabilities } from "@/app/lib/platform-capabilities";
 import type { DesktopAppRestrictionChecker } from "@/app/cloud/desktop-app-restrictions";
@@ -43,14 +44,16 @@ export function buildCommandPaletteSettingsItems(input: {
   developerMode: boolean;
   capabilities: Pick<PlatformCapabilities, "autoUpdate">;
   checkRestriction?: DesktopAppRestrictionChecker;
+  projects?: boolean;
+  onOpenOrganization?: () => void;
   onOpenSettings: (route: string) => void;
   onOpenExtensions: (section?: string) => void;
 }): PaletteItem[] {
   const checkRestriction = input.checkRestriction ?? (() => false);
-  const nav = getSettingsNavGroups({ developerMode: input.developerMode, capabilities: input.capabilities, checkRestriction });
+  const nav = getSettingsNavGroups({ developerMode: input.developerMode, capabilities: input.capabilities, checkRestriction, projects: input.projects });
   const tabs: SettingsTab[] = [
     ...nav.hub,
-    ...nav.workspace,
+    ...nav.workspace.filter((tab) => tab !== "project"),
     ...nav.global,
     ...nav.cloud,
   ];
@@ -58,8 +61,8 @@ export function buildCommandPaletteSettingsItems(input: {
   const tabItems = tabs.map((tab): PaletteItem => ({
     id: `settings:${tab}`,
     title: tab === "advanced" ? "Advanced settings" : getSettingsTabLabel(tab),
-    detail: getSettingsTabDescription(tab),
-    keywords: SETTINGS_KEYWORDS[tab],
+    detail: getSettingsTabDescription(tab, input.projects),
+    keywords: input.projects ? SETTINGS_KEYWORDS[tab]?.filter((keyword) => keyword !== "default model") : SETTINGS_KEYWORDS[tab],
     breadcrumb: "Settings",
     group: "settings",
     action: () => {
@@ -70,6 +73,14 @@ export function buildCommandPaletteSettingsItems(input: {
       input.onOpenSettings(`/settings/${tab}`);
     },
   }));
+
+  if (input.onOpenOrganization) tabItems.push({
+    id: "organization-settings",
+    title: t("status.organization_settings"),
+    group: "settings",
+    keywords: ["team", "members", "license", "billing", "organization"],
+    action: input.onOpenOrganization,
+  });
 
   const libraryItems = LIBRARY_SECTIONS.map((section): PaletteItem => ({
     id: `settings:extensions/${section.slug}`,

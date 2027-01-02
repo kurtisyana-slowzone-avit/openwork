@@ -6,6 +6,8 @@ import { BrowserRouter, HashRouter } from "react-router";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { initializeDenBootstrapConfig } from "./app/lib/den";
+import { isHostedPhone, isOpenworkGatewayRuntime } from "./app/lib/gateway-runtime";
+import { captureCheckoutReturn, captureSlackReview } from "./react-app/kernel/web-chat-handoff";
 import { startWebErrorMonitoring } from "./app/lib/error-monitoring";
 import { getOpenWorkDeployment } from "./app/lib/openwork-deployment";
 import { bootstrapTheme } from "./app/theme";
@@ -16,7 +18,6 @@ import {
   createDefaultPlatform,
   PlatformProvider,
 } from "./react-app/kernel/platform";
-import { AppProviders } from "./react-app/shell/providers";
 import { AppErrorBoundary } from "./react-app/shell/app-error-boundary";
 import { AppRoot } from "./react-app/shell/app-root";
 import { setWebNotificationHandler } from "./react-app/shell/desktop-notifications";
@@ -31,6 +32,8 @@ if (!root) {
 }
 
 const startup = Promise.resolve().then(async () => {
+  if (isHostedPhone()) captureCheckoutReturn(new URL(window.location.href));
+  if (isOpenworkGatewayRuntime()) captureSlackReview(new URL(window.location.href));
   startWebErrorMonitoring();
   bootstrapTheme();
   initLocale();
@@ -47,11 +50,9 @@ const startup = Promise.resolve().then(async () => {
     <QueryClientProvider client={queryClient}>
       <TooltipProvider>
         <PlatformProvider value={platform}>
-          <AppProviders>
-            <Router>
-              <AppRoot />
-            </Router>
-          </AppProviders>
+          <Router>
+            <AppRoot />
+          </Router>
         </PlatformProvider>
       </TooltipProvider>
     </QueryClientProvider>

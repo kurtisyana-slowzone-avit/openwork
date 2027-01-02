@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { join, relative, resolve, isAbsolute } from "node:path";
 import { deleteEnv, mergeEnv } from "@openwork/paths";
 import { startupPhase } from "./startup-phase.js";
+import { DEFAULT_START_MS, engineSpawnTimeoutMs } from "./engine-spawn-timeout.js";
 import { randomUUID } from "node:crypto";
 import { appendEngineOutputTail, createEngineStartupLineReader } from "./engine-output.js";
 
@@ -134,6 +135,12 @@ type ManagedOpencodeServerOptions = {
   stateDir?: string;
 };
 
+const MAX_STARTUP_MS = 90_000;
+
+export function engineStartupBudgetMs(lastOutputMs: number, minimumMs = DEFAULT_START_MS): number {
+  return Math.max(minimumMs, Math.min(MAX_STARTUP_MS, lastOutputMs + 15_000));
+}
+
 export class ManagedOpencodeExitError extends Error {
   readonly exitCode: number | null;
   readonly addressInUse: boolean;
@@ -195,6 +202,7 @@ async function startManagedOpencodeServer(
   options: ManagedOpencodeServerOptions,
   hostname: string,
   port: number,
+  firstAttemptStartedAt?: number,
 ): Promise<ManagedOpencodeServer> {
   const username = randomSecret();
   const password = randomSecret();
@@ -230,6 +238,9 @@ async function startManagedOpencodeServer(
 
   const processLifecycle = createManagedProcessClose(child);
 
+  const startedAt = firstAttemptStartedAt ?? performance.now();
+  const minimumMs = options.timeoutMs ?? engineSpawnTimeoutMs();
+  let retrySilentStart = false;
   let url: string;
   try {
     url = await new Promise<string>((resolve, reject) => {
@@ -237,8 +248,12 @@ async function startManagedOpencodeServer(
       let stdout = "";
       let stderr = "";
       let addressInUse = false;
+      let budgetMs = firstAttemptStartedAt === undefined ? minimumMs : MAX_STARTUP_MS;
       const output = () => `stdout:\n${stdout}\nstderr:\n${stderr}`;
       const collect = (tail: string, text: string) => {
+        if (firstAttemptStartedAt === undefined && options.timeoutMs === undefined && text.trim()) {
+          budgetMs = engineStartupBudgetMs(Math.floor(performance.now() - startedAt), minimumMs);
+        }
         addressInUse ||= /\bEADDRINUSE\b[\s\S]/.test((tail.length > 16 ? "_" : "") + tail.slice(-16) + text);
         return appendEngineOutputTail(tail, text);
       };
@@ -266,7 +281,23 @@ async function startManagedOpencodeServer(
         if (!match?.[1]) return fail(new Error(`Failed to parse OpenCode server URL from: ${line}\n${output()}`));
         done(match[1]);
       });
-      const timeout = setTimeout(() => fail(new Error(`Timeout waiting for OpenCode server after ${options.timeoutMs ?? 15000}ms\n${output()}`)), options.timeoutMs ?? 15000);
+      const checkDeadline = () => {
+        if (settled) return;
+        const remaining = startedAt + budgetMs - performance.now();
+        if (remaining > 0 && processLifecycle.isAlive()) {
+          timeout = setTimeout(checkDeadline, Math.ceil(remaining));
+          return;
+        }
+        retrySilentStart = firstAttemptStartedAt === undefined && options.timeoutMs === undefined &&
+          minimumMs === DEFAULT_START_MS && !stdout && !stderr && processLifecycle.isAlive();
+        fail(Object.assign(new Error(`Timeout waiting for OpenCode server after ${budgetMs}ms\n${output()}`), {
+          code: "ENGINE_START_TIMEOUT",
+          configuredTimeoutMs: minimumMs,
+          effectiveTimeoutMs: budgetMs,
+          engineWaitMs: Math.round(performance.now() - startedAt),
+        }));
+      };
+      let timeout = setTimeout(checkDeadline, Math.max(0, Math.ceil(startedAt + budgetMs - performance.now())));
       const onClose = (code: number | null) => {
         if (!settled) fail(new ManagedOpencodeExitError(code, output(),
           addressInUse || /\bEADDRINUSE$/.test(stdout) || /\bEADDRINUSE$/.test(stderr)));
@@ -286,6 +317,9 @@ async function startManagedOpencodeServer(
     });
   } catch (error) {
     await processLifecycle.close();
+    if (retrySilentStart && performance.now() - startedAt < MAX_STARTUP_MS) {
+      return startManagedOpencodeServer(options, hostname, port, startedAt);
+    }
     throw error;
   }
 

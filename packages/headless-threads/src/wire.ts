@@ -1,7 +1,9 @@
 import { z } from "zod";
+import { gatewayThreadFailure } from "./errors.js";
 
 import type {
   HeadlessThread,
+  HeadlessThreadFile,
   HeadlessThreadMessage,
   HeadlessThreadMessagePart,
   HeadlessThreadSnapshot,
@@ -79,8 +81,7 @@ const messageSchema = z
       })
       .passthrough(),
     parts: z.array(partSchema),
-  })
-  .passthrough();
+  });
 
 const todoSchema = z
   .object({
@@ -103,7 +104,7 @@ export const threadSnapshotSchema = z.object({
 });
 
 export type SessionWire = z.infer<typeof sessionSchema>;
-export type MessageWire = z.infer<typeof messageSchema>;
+export type MessageWire = z.infer<typeof messageSchema> & { files?: HeadlessThreadFile[] };
 type PartWire = z.infer<typeof partSchema>;
 type TodoWire = z.infer<typeof todoSchema>;
 
@@ -146,16 +147,21 @@ function stringField(records: Array<Record<string, unknown> | null>, keys: strin
 }
 
 function toMessageError(value: unknown): HeadlessThreadMessage["error"] {
+  if (value == null) return null;
+  const gateway = gatewayThreadFailure(value);
   const outer = record(value);
-  if (!outer) return null;
+  if (!outer) return gateway;
   const data = record(outer.data);
   const cause = record(data?.cause);
+  const statusCode = [outer.statusCode, data?.statusCode].find((status) => typeof status === "number");
+  if (gateway) return { ...gateway, ...(typeof statusCode === "number" ? { statusCode } : {}) };
   return {
     name: stringField([outer, data, cause], ["name", "code", "type"]) ?? "ExecutionError",
     message: stringField([outer, data, cause], ["message", "error", "detail"]) ?? "The agent turn failed.",
     retryable: typeof outer.retryable === "boolean"
       ? outer.retryable
       : typeof data?.retryable === "boolean" ? data.retryable : null,
+    ...(typeof statusCode === "number" ? { statusCode } : {}),
   };
 }
 
@@ -176,6 +182,7 @@ export function toThreadMessage(message: MessageWire): HeadlessThreadMessage {
       cost: message.info.cost ?? 0,
     } : null,
     parts: message.parts.map(toPart),
+    ...(message.info.role === "user" && message.files?.length ? { files: message.files } : {}),
   };
 }
 

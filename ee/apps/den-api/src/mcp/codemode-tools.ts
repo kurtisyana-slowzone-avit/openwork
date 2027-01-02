@@ -6,8 +6,8 @@ import { Effect } from "effect"
 import { z } from "zod"
 import type { ExternalMcpConnectionRow } from "../capability-sources/external-mcp-connections.js"
 import type { NativeProviderConnectionEntry } from "../capability-sources/native-provider-connections.js"
-import { listExternalMcpTools } from "../capability-sources/external-mcp-client-runtime.js"
-import { createExternalMcpLifecycleDeadline, EXTERNAL_MCP_TOOL_LIFECYCLE_TIMEOUT_MS } from "../capability-sources/external-mcp-client.js"
+import { listExternalMcpTools } from "../capability-sources/enterprise-mcp-client-adapter.js"
+import { createExternalMcpLifecycleDeadline, EXTERNAL_MCP_TOOL_LIFECYCLE_TIMEOUT_MS } from "../capability-sources/external-mcp-lifecycle.js"
 import { isToolDisabled } from "../capability-sources/external-mcp-tool-policy.js"
 import { isNativeCapabilityPath } from "../capability-sources/provider-registry.js"
 import { personalAgentCredentialMember } from "../personal-agents/shared-logins.js"
@@ -295,6 +295,7 @@ export async function buildExternalMcpToolTree(input: {
   organizationId: string
   member: McpMemberIdentity | null
   scopes: ReadonlySet<string>
+  browserApprovalUserId?: string
   redirectUriBase: string
   namespaceContext?: CodemodeConnectionNamespaceContext
   required?: readonly RequiredCapability[]
@@ -355,6 +356,7 @@ export async function buildExternalMcpToolTree(input: {
         organizationId: input.organizationId,
         member: memberIdentity,
         scopes: input.scopes,
+        browserApprovalUserId: input.browserApprovalUserId,
         connectionId: connection.id,
         toolName: tool.name,
         args: stripUndefinedEntries(args),

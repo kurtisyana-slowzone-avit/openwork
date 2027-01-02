@@ -1,6 +1,6 @@
 /** @jsxImportSource react */
 import { useReducer, useRef, useState } from "react";
-import { Loader2, Plus } from "lucide-react";
+import { ChevronLeft, Loader2, Plus } from "lucide-react";
 
 import {
   Dialog,
@@ -16,6 +16,7 @@ import type { SecretFieldHandle } from "@/components/secret-field";
 import { SecretTextInput } from "../../../design-system/secret-text-input";
 import { TextInput } from "../../../design-system/text-input";
 import type { McpDirectoryInfo } from "@/app/constants";
+import { PublicPart } from "@/react-app/kernel/modules/public-part";
 import { t } from "@/i18n";
 import type { McpConnectResult } from "../store";
 import { conflictsWithOpenworkConnect } from "../mcp-connection-boundary";
@@ -24,6 +25,7 @@ import { submitMcpEntry } from "./add-mcp-submission";
 export type AddMcpModalProps = {
   open: boolean;
   onClose: () => void;
+  onBack?: () => void;
   onAdd: (entry: McpDirectoryInfo) => Promise<McpConnectResult>;
   busy: boolean;
 };
@@ -97,6 +99,10 @@ export function AddMcpModal(props: AddMcpModalProps) {
         dispatch({ error: t("mcp.url_or_command_required"), submitting: false });
         return;
       }
+      if (!URL.canParse(trimmedUrl) || !/^https?:\/\//i.test(trimmedUrl)) {
+        dispatch({ error: t("mcp.invalid_web_address"), submitting: false });
+        return;
+      }
       if (!oauthClientId && (hasClientSecret || oauthScope)) {
         dispatch({ error: t("mcp.oauth_client_id_required"), submitting: false });
         return;
@@ -166,21 +172,32 @@ export function AddMcpModal(props: AddMcpModalProps) {
     >
       <DialogContent className="flex max-h-[90vh] min-h-0 w-full max-w-lg flex-col overflow-hidden sm:max-w-lg">
         <DialogHeader>
-          <DialogTitle>
-            {t("mcp.add_modal_title")}
-          </DialogTitle>
+          <div className="flex items-center gap-2">
+            {props.onBack && (
+              <PublicPart path="connections.add.back" value={{ label: t("common.back"), disabled: state.submitting }}>
+                {({ label, disabled }) => (
+                  <Button variant="ghost" size="icon-sm" aria-label={label} disabled={disabled} onClick={() => { reset(); props.onBack?.(); }}><ChevronLeft /></Button>
+                )}
+              </PublicPart>
+            )}
+            <PublicPart path="connections.add.heading" value={{ title: t("mcp.add_modal_title") }}>
+              {({ title }) => <DialogTitle>{title}</DialogTitle>}
+            </PublicPart>
+          </div>
           <DialogDescription>
             {t("mcp.add_modal_subtitle")}
           </DialogDescription>
         </DialogHeader>
 
         <div className="min-h-0 flex-1 space-y-4 overflow-y-auto">
-          <TextInput
-            label={t("mcp.server_name")}
-            placeholder={t("mcp.server_name_placeholder")}
-            value={state.name}
-            onChange={(event) => dispatch({ name: event.currentTarget.value })}
-          />
+          <PublicPart path="connections.add.name" value={{ placeholder: t("mcp.server_name_placeholder") }}>
+            {({ placeholder }) => <TextInput
+              label={t("mcp.server_name")}
+              placeholder={placeholder}
+              value={state.name}
+              onChange={(event) => dispatch({ name: event.currentTarget.value })}
+            />}
+          </PublicPart>
 
           <div>
             <div className="mb-1 text-xs font-medium text-dls-secondary">
@@ -240,9 +257,11 @@ export function AddMcpModal(props: AddMcpModalProps) {
                 </button>
                 {state.oauthExpanded ? (
                   <div className="space-y-3 border-t border-dls-border px-3 py-3">
-                    <div className="text-[11px] leading-relaxed text-dls-secondary">
-                      {t("mcp.oauth_advanced_hint")}
-                    </div>
+                    <PublicPart path="connections.add.oauth" value={{}}>
+                      <div className="text-[11px] leading-relaxed text-dls-secondary">
+                        {t("mcp.oauth_advanced_hint")}
+                      </div>
+                    </PublicPart>
                     <TextInput
                       label={t("mcp.oauth_client_id")}
                       placeholder={t("mcp.oauth_client_id_placeholder")}

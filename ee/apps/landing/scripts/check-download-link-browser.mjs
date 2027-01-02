@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Drives the phone "email me the download link" flow in an already running headless Chrome,
-// against a landing dev server whose DEN_API_URL points at a local development Den with the feature on.
+// against a landing dev server whose DEN_API_URL points at a local development Den with DEN_DEPLOYMENT=cloud.
 // node scripts/check-download-link-browser.mjs --base-url http://127.0.0.1:3077 --den http://127.0.0.1:8795 --cdp http://127.0.0.1:9377 --screenshots /absolute/output/path
 import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
@@ -73,6 +73,14 @@ async function type(selector, text) {
   await send("Input.insertText", { text });
 }
 const text = () => evaluate("document.querySelector('main').innerText");
+async function checkPhoneEntry() {
+  const links = `Array.from(document.querySelectorAll('a')).filter(a => a.textContent.trim() === 'Try OpenWork free')`;
+  assert.deepEqual(await evaluate(`${links}.map(a => [a.href, a.target])`), [["https://web.openworklabs.com/", ""]]);
+  await evaluate(`document.querySelector('[aria-label="Open navigation menu"]').click()`);
+  await waitFor(`${links}.length === 2`, "phone menu and page both offer Web");
+  assert.equal(await evaluate(`${links}.every(a => a.href === "https://web.openworklabs.com/" && !a.target)`), true);
+  await evaluate(`document.querySelector('[aria-label="Close navigation menu"]').click()`);
+}
 async function lastEmail() {
   const listed = await (await fetch(`${den}/v1/dev/emails?template=downloadLink`)).json();
   const html = await (await fetch(`${den}/v1/dev/emails/last?template=downloadLink`)).text();
@@ -92,7 +100,16 @@ try {
   assert.equal(await evaluate("document.documentElement.scrollWidth <= innerWidth"), true, "no sideways scroll on a phone");
   await shot("cowork-phone-form");
 
+  await navigate("/pricing");
+  await checkPhoneEntry();
+  assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('main a[href*="/dashboard/billing"]'), a => a.href)`), [
+    "https://app.openworklabs.com/dashboard/billing",
+    "https://app.openworklabs.com/dashboard/billing?plan=enterprise",
+  ]);
   await navigate("/");
+  await checkPhoneEntry();
+  assert.equal((await text()).includes("Open in browser instead"), false);
+  await evaluate(`document.querySelector('main input[type="email"]').closest('details').querySelector('summary').click()`);
   await waitFor(`Boolean(document.querySelector('main input[type="email"]'))`, "the email field on the homepage");
   assert.equal(await evaluate(`document.querySelector('main input[type="email"]').labels.length`), 1, "the field has a label");
   await shot("home-phone-form");
@@ -113,7 +130,10 @@ try {
   console.log(`PASS phone: the link was emailed to ${address} with the campaign it arrived with`);
 
   await device("desktop");
+  await navigate("/pricing");
+  assert.equal(await evaluate(`document.querySelector('main a[href*="mode=sign-up"]').href`), "https://app.openworklabs.com/?mode=sign-up");
   await navigate("/");
+  assert.equal(await evaluate(`document.querySelectorAll('a[href^="https://web.openworklabs.com"]').length`), 0);
   assert.equal(await evaluate(`document.querySelectorAll('main input[type="email"]').length`), 0, "no email field on a computer");
   await navigate("/alternatives/claude-cowork");
   assert.equal(await evaluate(`document.querySelectorAll('main input[type="email"]').length`), 0, "no email field on a computer");
@@ -121,6 +141,15 @@ try {
   assert.equal(await evaluate(`Boolean(document.querySelector('main header a[href="/enterprise"]'))`), true, "buyers get a way to the enterprise page");
   await shot("cowork-desktop");
   console.log("PASS computer: the download button is unchanged and the enterprise link is there");
+
+  for (const path of ["/alternatives/claude-desktop", "/alternatives/open-source-claude"]) {
+    await device("phone");
+    await navigate(path);
+    await waitFor(`Boolean(document.querySelector('main input[type="email"]'))`, `the email field on a phone at ${path}`);
+    await device("desktop");
+    await navigate(path);
+    assert.equal(await evaluate(`document.querySelectorAll('main input[type="email"]').length`), 0, `no email field on a computer at ${path}`);
+  }
 
   for (const kind of ["desktop", "phone"]) {
     await device(kind);

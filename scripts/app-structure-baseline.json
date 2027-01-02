@@ -298,12 +298,6 @@
     {
       "file": "apps/app/src/components/chat/message-list.tsx",
       "rule": "legacy-react-app",
-      "target": "apps/app/src/react-app/domains/session/sync/attachment-file-part",
-      "count": 1
-    },
-    {
-      "file": "apps/app/src/components/chat/message-list.tsx",
-      "rule": "legacy-react-app",
       "target": "apps/app/src/react-app/domains/session/sync/rejected-turn",
       "count": 1
     },
@@ -446,18 +440,6 @@
       "count": 1
     },
     {
-      "file": "apps/app/src/components/markdown/link-action-menu.tsx",
-      "rule": "legacy-react-app",
-      "target": "apps/app/src/react-app/domains/session/artifacts/resolve-open-target",
-      "count": 1
-    },
-    {
-      "file": "apps/app/src/components/markdown/link-action-menu.tsx",
-      "rule": "legacy-react-app",
-      "target": "apps/app/src/react-app/kernel/platform",
-      "count": 1
-    },
-    {
       "file": "apps/app/src/components/markdown/markdown-primitive.ts",
       "rule": "legacy-react-app",
       "target": "apps/app/src/react-app/domains/session/artifacts/local-path",
@@ -563,12 +545,6 @@
       "file": "apps/app/src/components/tools/openwork-automation-proposal.tsx",
       "rule": "legacy-react-app",
       "target": "apps/app/src/react-app/domains/automations/automation-editor",
-      "count": 1
-    },
-    {
-      "file": "apps/app/src/components/tools/openwork-automation-proposal.tsx",
-      "rule": "legacy-react-app",
-      "target": "apps/app/src/react-app/domains/automations/automation-format",
       "count": 1
     },
     {
@@ -1232,12 +1208,6 @@
       "count": 1
     },
     {
-      "file": "apps/app/src/react-app/domains/models/model-picker-panel.tsx",
-      "rule": "cross-domain",
-      "target": "apps/app/src/react-app/domains/cloud/auto-access-ui",
-      "count": 1
-    },
-    {
       "file": "apps/app/src/react-app/domains/models/use-model-catalog.ts",
       "rule": "cross-domain",
       "target": "apps/app/src/react-app/domains/cloud/auto-access-ui",
@@ -1505,12 +1475,6 @@
       "file": "apps/app/src/react-app/domains/session/sidebar/account-status-menu.tsx",
       "rule": "cross-domain",
       "target": "apps/app/src/react-app/domains/connections/use-session-mcp-maintenance",
-      "count": 1
-    },
-    {
-      "file": "apps/app/src/react-app/domains/session/sidebar/account-status-menu.tsx",
-      "rule": "cross-domain",
-      "target": "apps/app/src/react-app/domains/settings/cloud/control-plane-url",
       "count": 1
     },
     {
@@ -1972,12 +1936,6 @@
     {
       "file": "apps/app/src/react-app/domains/settings/pages/keyboard-shortcuts-view.tsx",
       "rule": "cross-domain",
-      "target": "apps/app/src/react-app/domains/models/catalog",
-      "count": 1
-    },
-    {
-      "file": "apps/app/src/react-app/domains/settings/pages/keyboard-shortcuts-view.tsx",
-      "rule": "cross-domain",
       "target": "apps/app/src/react-app/domains/models/model-picker-list",
       "count": 1
     },
@@ -2075,12 +2033,6 @@
       "file": "apps/app/src/react-app/domains/settings/pages/mcp-view.tsx",
       "rule": "cross-domain",
       "target": "apps/app/src/react-app/domains/connections/use-org-mcp-connections",
-      "count": 1
-    },
-    {
-      "file": "apps/app/src/react-app/domains/settings/pages/mcp-view.tsx",
-      "rule": "cross-domain",
-      "target": "apps/app/src/react-app/domains/session/surface/composer/connector-token",
       "count": 1
     },
     {
@@ -2351,7 +2303,6 @@
     "apps/app/src/components/chat/credential-prompt-fields.ts",
     "apps/app/src/components/chat/credential-prompt.ts",
     "apps/app/src/components/chat/current-tool-lifecycle-context.tsx",
-    "apps/app/src/components/chat/file-chip.tsx",
     "apps/app/src/components/chat/image-attachment-badge.tsx",
     "apps/app/src/components/chat/image-lightbox.tsx",
     "apps/app/src/components/chat/mcp-app-diagnostics.ts",
@@ -2379,7 +2330,6 @@
     "apps/app/src/components/chat/tool-aggregate-group.tsx",
     "apps/app/src/components/chat/utils.ts",
     "apps/app/src/components/descriptive-button.tsx",
-    "apps/app/src/components/dither-backdrop.tsx",
     "apps/app/src/components/find-field.tsx",
     "apps/app/src/components/markdown/github-references.ts",
     "apps/app/src/components/markdown/link-action-menu.tsx",

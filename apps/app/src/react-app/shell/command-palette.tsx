@@ -1,5 +1,7 @@
 /** @jsxImportSource react */
+import { agentDisplayName } from "../kernel/capability-draft";
 import {
+  memo,
   useEffect,
   useMemo,
   useRef,
@@ -29,7 +31,8 @@ import {
   CommandShortcut,
 } from "@/components/ui/command";
 import { Button } from "@/components/ui/button";
-import { ChevronLeftIcon } from "lucide-react";
+import { ChevronLeftIcon, SearchIcon } from "lucide-react";
+import { PublicPart } from "@/react-app/kernel/modules/public-part";
 import type { ModelOption, ModelRef } from "@/app/types";
 import { useModelChoice } from "@/react-app/domains/models/use-model-catalog";
 import { useCheckDesktopRestriction } from "../domains/cloud/desktop-config-provider";
@@ -51,8 +54,9 @@ import {
   type PaletteItem,
   type PaletteResultGroup,
 } from "./command-palette-search";
+import { useOrganizationNavigation } from "@/react-app/infra/organization-navigation";
 import { buildCommandPaletteSettingsItems } from "./command-palette-settings";
-import { buildSessionGroupActions } from "@/react-app/domains/session/sidebar/session-menu-actions";
+import { assignmentLabel, buildSessionGroupActions, type AssignmentKind } from "@/react-app/domains/session/sidebar/session-menu-actions";
 import { sessionGroupActionsToPalette } from "./command-palette-session-actions";
 
 export type { PaletteItem } from "./command-palette-search";
@@ -67,6 +71,47 @@ function paletteItemSearchValue(item: unknown) {
   return [title, detail, searchText]
     .filter((value): value is string => typeof value === "string")
     .join(" ");
+}
+
+function paletteCopy(mode: CommandPaletteMode, assignmentKind?: AssignmentKind) {
+  switch (mode) {
+    case "root":
+      return {
+        heading: t("session.palette_title_actions"),
+        placeholder: "Search actions and settings…",
+        empty: "No matches. Try a different word, or type > for actions only.",
+      };
+    case "split-sessions":
+      return {
+        heading: t("session_management.open_in_split_view"),
+        placeholder: "Search sessions and workspaces...",
+        empty: t("session.palette_no_matches"),
+      };
+    case "accessible-items":
+      return {
+        heading: "Accessible items",
+        placeholder: "Search servers and artifacts...",
+        empty: "No accessible items found for this session.",
+      };
+    case "agents":
+      return {
+        heading: t("session.cmd_agents_title"),
+        placeholder: t("session.palette_placeholder_agents"),
+        empty: t("session.palette_no_matches"),
+      };
+    case "groups":
+      return {
+        heading: assignmentLabel(assignmentKind),
+        placeholder: assignmentKind === "project" ? t("projects.find") : assignmentKind === "folder" ? t("chat_groups.search") : "Search groups...",
+        empty: assignmentKind ? t("session.palette_no_matches") : "No groups found for this workspace.",
+      };
+    case "models":
+      return {
+        heading: "Models",
+        placeholder: t("session.palette_placeholder_actions"),
+        empty: t("session.palette_no_matches"),
+      };
+  }
 }
 
 export type AccessibleTargetOption = {
@@ -103,7 +148,9 @@ export type CommandPaletteProps = {
   secondarySession?: CommandPaletteSessionRef | null;
   onCloseSplitSession?: () => void;
   onCreateNewSession: () => void;
+  projects?: boolean;
   onCreateNewSplitSession?: () => void;
+  newSplitDisabledReason?: string;
   onOpenSettings: (route?: string) => void;
   onOpenExtensions: (section?: string) => void;
   onToggleSidebar?: () => void;
@@ -124,6 +171,7 @@ export type CommandPaletteProps = {
   onHideAccessibleTarget?: (target: AccessibleTargetOption) => void;
   sessions: SessionOption[];
   sessionGroups?: SessionGroupOption[];
+  assignmentKind?: AssignmentKind;
   currentSessionForGroupMove?: { title: string } | null;
   currentSessionGroupId?: string | null;
   onMoveCurrentSessionToGroup?: (groupId: string | null) => void;
@@ -134,7 +182,9 @@ export type CommandPaletteProps = {
   onSelectAgent?: (agent: string | null) => void;
 };
 
-export function CommandPalette(props: CommandPaletteProps) {
+export const CommandPalette = memo(CommandPaletteDialog, (previous, next) => !previous.open && !next.open);
+
+function CommandPaletteDialog(props: CommandPaletteProps) {
   const platform = usePlatform();
   const shortcutOs = resolveShortcutOs(platform.os, typeof navigator === "undefined" ? "" : navigator.platform);
   const engine = useOpencodeEngineControls(props.engineClient, props.open);
@@ -204,8 +254,8 @@ export function CommandPalette(props: CommandPaletteProps) {
   const rootItems = useMemo<PaletteItem[]>(() => [
     {
       id: "new-session",
-      title: t("session.cmd_new_session_title"),
-      detail: t("session.cmd_new_session_detail"),
+      title: props.projects ? t("projects.new_chat") : t("session.cmd_new_session_title"),
+      detail: props.projects ? t("projects.none") : t("session.cmd_new_session_detail"),
       meta: t("session.cmd_new_session_meta"),
       keywords: ["new task", "new chat", "conversation", "start"],
       group: ACTIONS_GROUP,
@@ -231,10 +281,12 @@ export function CommandPalette(props: CommandPaletteProps) {
       ? [{
           id: "new-split",
           title: t("session_management.new_split"),
-          detail: "Start an empty session beside this one",
+          detail: props.newSplitDisabledReason ?? "Start an empty session beside this one",
+          disabled: Boolean(props.newSplitDisabledReason),
           meta: "Workbench",
           searchText: "new side chat new split empty session side by side pane",
           action: () => {
+            if (props.newSplitDisabledReason) return;
             props.onClose();
             props.onCreateNewSplitSession?.();
           },
@@ -288,9 +340,9 @@ export function CommandPalette(props: CommandPaletteProps) {
     ...(canMoveCurrentSessionToGroup
       ? [{
           id: "move-to-group",
-          title: t("session_management.move_to_group"),
+          title: assignmentLabel(props.assignmentKind),
           detail: props.currentSessionForGroupMove?.title,
-          meta: sessionGroupCount > 0 ? `${sessionGroupCount.toLocaleString()} groups` : "No groups",
+          meta: props.assignmentKind ? undefined : sessionGroupCount > 0 ? `${sessionGroupCount.toLocaleString()} groups` : "No groups",
           searchText: "move to group add task session folder organize",
           group: ACTIONS_GROUP,
           action: () => {
@@ -335,9 +387,15 @@ export function CommandPalette(props: CommandPaletteProps) {
     },
   ], [accessibleTargetCount, canMoveCurrentSessionToGroup, hasNestedModelPicker, props, sessionGroupCount, currentModelTitle, modelControls, shortcutOs]);
 
+  const organization = useOrganizationNavigation();
   const settingsItems = useMemo(
     () => buildCommandPaletteSettingsItems({
+      onOpenOrganization: organization ? () => {
+        props.onClose();
+        organization.open();
+      } : undefined,
       developerMode: props.developerMode,
+      projects: props.projects,
       capabilities: platform.capabilities,
       checkRestriction: checkDesktopRestriction,
       onOpenSettings: (route) => {
@@ -350,12 +408,14 @@ export function CommandPalette(props: CommandPaletteProps) {
       },
     }),
     [
+      organization,
       checkDesktopRestriction,
       platform.capabilities,
       props.developerMode,
       props.onClose,
       props.onOpenExtensions,
       props.onOpenSettings,
+      props.projects,
     ],
   );
 
@@ -399,7 +459,7 @@ export function CommandPalette(props: CommandPaletteProps) {
     ...(props.onCreateWorkspace
       ? [{
           id: "workspace.create",
-          title: "New workspace…",
+          title: props.projects ? t("projects.new_project") : "New workspace…",
           keywords: ["open folder", "add project", "directory"],
           group: ACTIONS_GROUP,
           action: () => {
@@ -494,7 +554,7 @@ export function CommandPalette(props: CommandPaletteProps) {
       },
       ...agents.map((agent) => ({
         id: `agent:${agent.name}`,
-        title: agent.name.charAt(0).toUpperCase() + agent.name.slice(1),
+        title: agentDisplayName(agent),
         detail: agent.description,
         meta: props.selectedAgent === agent.name ? t("session.cmd_agent_active") : undefined,
         searchText: `agent ${agent.name} ${agent.description ?? ""}`.toLowerCase(),
@@ -504,6 +564,7 @@ export function CommandPalette(props: CommandPaletteProps) {
   }, [agents, props]);
 
   const groupItems = useMemo<PaletteItem[]>(() => sessionGroupActionsToPalette(buildSessionGroupActions({
+    assignmentKind: props.assignmentKind,
     groups: props.sessionGroups ?? [],
     assignedGroupId: props.currentSessionGroupId ?? null,
     onAssignGroup: (groupId) => props.onMoveCurrentSessionToGroup?.(groupId),
@@ -558,6 +619,7 @@ export function CommandPalette(props: CommandPaletteProps) {
           : [];
 
   const renderPaletteItem = (item: PaletteItem) => {
+    const disabled = Boolean(item.disabled);
     return <CommandItem
       key={item.id}
       value={mode === "root" ? item.id : item}
@@ -571,44 +633,53 @@ export function CommandPalette(props: CommandPaletteProps) {
       }}
     >
       <div className="min-w-0 flex-1">
-        <div className="truncate font-medium">{item.title}</div>
+        <PublicPart path="palette.item.name" value={{ mode, group: item.group ?? ACTIONS_GROUP, disabled }}>
+          <div className="truncate font-medium">{item.title}</div>
+        </PublicPart>
         {item.breadcrumb || item.detail ? (
-          <div data-slot="command-item-detail" className="truncate text-muted-foreground text-xs">
-            {item.breadcrumb ? (
-              <span className="text-muted-foreground/72">
-                {item.breadcrumb}{item.detail ? " › " : ""}
-              </span>
-            ) : null}
-            {item.detail}
-          </div>
+          <PublicPart path="palette.item.detail" value={{ mode, disabled, breadcrumb: Boolean(item.breadcrumb) }}>
+            <div data-slot="command-item-detail" className="truncate text-muted-foreground text-xs">
+              {item.breadcrumb ? (
+                <span className="text-muted-foreground/72">
+                  {item.breadcrumb}{item.detail ? " › " : ""}
+                </span>
+              ) : null}
+              {item.detail}
+            </div>
+          </PublicPart>
         ) : null}
         {item.searchText ? (
           <span className="sr-only">{item.searchText}</span>
         ) : null}
       </div>
       {item.shortcut || item.meta ? (
-        <CommandShortcut className="tracking-normal">{item.shortcut ?? item.meta}</CommandShortcut>
+        <PublicPart path="palette.item.hint" value={{ mode, disabled, shortcut: Boolean(item.shortcut) }}>
+          <CommandShortcut className="tracking-normal">{item.shortcut ?? item.meta}</CommandShortcut>
+        </PublicPart>
       ) : null}
     </CommandItem>;
   };
+
+  const { heading, placeholder, empty } = paletteCopy(mode, props.assignmentKind);
+  const backButton = mode !== "root" && (
+    <PublicPart path="palette.back" value={{ mode, label: t("common.back"), Icon: ChevronLeftIcon }}>
+      {({ Icon, label }) => (
+        <Button variant="outline" size="icon-sm" className={mode === "models" ? "mr-2 rounded-xl" : "rounded-xl"} onClick={navigateBack}>
+          <Icon className="size-4" />
+          <span className="sr-only">{label}</span>
+        </Button>
+      )}
+    </PublicPart>
+  );
 
   return (
     <>
     <CommandDialog open={props.open} onOpenChange={handleOpenChange}>
       <CommandDialogPopup onKeyDownCapture={handleEscape}>
         <CommandDialogTitle>
-          {mode === "split-sessions"
-              ? t("session_management.open_in_split_view")
-            : mode === "accessible-items"
-              ? "Accessible items"
-              : mode === "agents"
-                ? t("session.cmd_agents_title")
-                : mode === "groups"
-                  ? "Move to Group"
-                  : mode === "models"
-                    ? "Models"
-                  : t("session.palette_title_actions")
-          }
+          <PublicPart path="palette.heading" value={{ mode, label: heading }}>
+            {({ label }) => label}
+          </PublicPart>
         </CommandDialogTitle>
         {mode === "models" ? (
           <div data-testid="palette-model-picker" className="flex min-h-0 flex-1 flex-col"
@@ -621,10 +692,7 @@ export function CommandPalette(props: CommandPaletteProps) {
             <ModelPickerList searchInputRef={searchInputRef} autoFocusSearch={false}
               options={props.modelOptions ?? []} current={props.selectedModel ?? { providerID: "", modelID: "" }}
               currentBehaviorValue={props.selectedModelBehavior} query={query} onQueryChange={setQuery}
-              leading={<Button variant="outline" size="icon-sm" className="mr-2 rounded-xl" onClick={navigateBack}>
-                <ChevronLeftIcon className="size-4" />
-                <span className="sr-only">{t("common.back")}</span>
-              </Button>}
+              leading={backButton}
               onSelect={(option, behavior) => choice.choose(option, () => {
                 props.onSelectModel?.({ providerID: option.providerID, modelID: option.modelID }, behavior?.variant);
                 props.onClose();
@@ -639,34 +707,26 @@ export function CommandPalette(props: CommandPaletteProps) {
               : { itemToStringValue: paletteItemSearchValue })}
           >
             <CommandHeader className="flex items-center gap-0">
-              {mode !== "root" && (
-                <Button variant="outline" size="icon-sm" className="rounded-xl" onClick={navigateBack}>
-                  <ChevronLeftIcon className="size-4" />
-                  <span className="sr-only">{t("common.back")}</span>
-                </Button>
-              )}
-              <CommandInput
-                ref={searchInputRef}
-                data-command-palette-input
-                className="w-full"
-                placeholder={
-                  mode === "root"
-                    ? "Search actions and settings…"
-                    : mode === "split-sessions"
-                      ? "Search sessions and workspaces..."
-                    : mode === "accessible-items"
-                      ? "Search servers and artifacts..."
-                      : mode === "agents"
-                        ? t("session.palette_placeholder_agents")
-                        : mode === "groups"
-                          ? "Search groups..."
-                          : t("session.palette_placeholder_actions")
-                }
-                onKeyDown={handleBackspace}
-              />
+              {backButton}
+              <PublicPart path="palette.input" value={{ mode, placeholder, Icon: SearchIcon }}>
+                {({ placeholder, Icon }) => (
+                  <CommandInput
+                    ref={searchInputRef}
+                    data-command-palette-input
+                    className="w-full"
+                    placeholder={placeholder}
+                    startAddon={<Icon />}
+                    onKeyDown={handleBackspace}
+                  />
+                )}
+              </PublicPart>
             </CommandHeader>
             <CommandPanel>
-              <CommandEmpty>{mode === "root" ? "No matches. Try a different word, or type > for actions only." : mode === "accessible-items" ? "No accessible items found for this session." : mode === "groups" ? "No groups found for this workspace." : t("session.palette_no_matches")}</CommandEmpty>
+              <CommandEmpty>
+                <PublicPart path="palette.empty" value={{ mode, label: empty }}>
+                  {({ label }) => label}
+                </PublicPart>
+              </CommandEmpty>
               <CommandList>
                 {mode === "root"
                   ? (group: PaletteResultGroup) => (
@@ -675,7 +735,11 @@ export function CommandPalette(props: CommandPaletteProps) {
                         items={group.items}
                         data-command-palette-group={group.value}
                       >
-                        <CommandGroupLabel>{group.label}</CommandGroupLabel>
+                        <CommandGroupLabel>
+                          <PublicPart path="palette.group.heading" value={{ group: group.value, label: group.label, count: group.items.length }}>
+                            {({ label }) => label}
+                          </PublicPart>
+                        </CommandGroupLabel>
                         <CommandCollection>
                           {renderPaletteItem}
                         </CommandCollection>
@@ -685,8 +749,12 @@ export function CommandPalette(props: CommandPaletteProps) {
               </CommandList>
             </CommandPanel>
             <CommandFooter>
-              <span>{t("session.palette_hint_navigate")}</span>
-              <span>{t("session.palette_hint_run")}</span>
+              <PublicPart path="palette.footer.navigate" value={{ mode, label: t("session.palette_hint_navigate") }}>
+                {({ label }) => <span>{label}</span>}
+              </PublicPart>
+              <PublicPart path="palette.footer.run" value={{ mode, label: t("session.palette_hint_run") }}>
+                {({ label }) => <span>{label}</span>}
+              </PublicPart>
             </CommandFooter>
           </Command>
         )}

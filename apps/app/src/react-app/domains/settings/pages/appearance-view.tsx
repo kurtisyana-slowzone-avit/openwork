@@ -1,6 +1,8 @@
 /** @jsxImportSource react */
+import { PublicPart } from "@/react-app/kernel/modules/public-part";
 import { isDesktopRuntime } from "@/app/utils";
-import type { Language } from "@/i18n";
+import { t, type Language } from "@/i18n";
+import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { LanguageSection } from "../appearance/language-section";
 import { ThemeSection } from "../appearance/theme-section";
@@ -8,6 +10,7 @@ import { WindowSection } from "../appearance/window-section";
 import { LayoutStack } from "../settings-layout";
 
 export type AppearanceViewProps = {
+  projects?: { available: boolean; active: boolean; busy: boolean; switchLayout: (enable: boolean) => Promise<void> };
   busy: boolean;
   themeMode: "light" | "dark" | "system";
   setThemeMode: (value: "light" | "dark" | "system") => void;
@@ -18,9 +21,31 @@ export type AppearanceViewProps = {
 };
 
 export function AppearanceView(props: AppearanceViewProps) {
+  const projects = props.projects;
   return (
     <LayoutStack>
       <ThemeSection {...props} />
+      {projects?.available && <>
+        <Separator />
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <PublicPart path="settings.appearance.projects.heading" value={{ label: t("projects.layout") }}>
+            {({ label }) => (
+              <div className="min-w-48 flex-1 text-sm">
+                <h3 className="font-medium">{label}</h3>
+                <p className="mt-1 text-muted-foreground">{t("projects.description")}</p>
+              </div>
+            )}
+          </PublicPart>
+          <PublicPart path="settings.appearance.projects.switchLayout" value={{ label: projects.active ? t("projects.classic") : t("projects.switch"), disabled: projects.busy }}>
+            {({ label }) => (
+              <Button variant="outline" size="sm" disabled={projects.busy}
+                onClick={() => void projects.switchLayout(!projects.active)}>
+                {label}
+              </Button>
+            )}
+          </PublicPart>
+        </div>
+      </>}
       <Separator />
       <LanguageSection {...props} />
       {isDesktopRuntime() ? (

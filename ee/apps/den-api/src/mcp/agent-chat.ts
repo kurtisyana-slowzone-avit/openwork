@@ -1,3 +1,4 @@
+import { driveFeatures } from "../drives/connection.js"
 import { StreamableHTTPTransport } from "@hono/mcp"
 import { McpServer } from "@modelcontextprotocol/server"
 import { normalizeDenTypeId } from "@openwork-ee/utils/typeid"
@@ -25,6 +26,7 @@ import { registerAgentConnectorRequestTool, searchOffAgentTools, searchWords, wo
 import { registerAgentMemoryTools } from "./agent-memory-tools.js"
 import { appAuthoringStarter } from "./app-authoring-starter.js"
 import { AppBuilderError, mcpAppLaunchResult, registerAppBuilderTools, searchMcpApps } from "./app-builder-tools.js"
+import { artifactStorageSupported } from "../mcp-app-storage/index.js"
 import { bindMcpAppStorage } from "./app-storage-tools.js"
 import { resolveMcpAppTools } from "./app-tools.js"
 import { harnessFeedbackAvailable, registerHarnessFeedbackTool } from "./harness-feedback.js"
@@ -66,7 +68,7 @@ export function registerAgentChatMcpRoutes<T extends { Variables: RequestIdVaria
     const scopes = principal.scopes
     const redirectUriBase = resolvePublicOrigin(raw, env.apiPublicUrl)
     const internalApp: InternalApp = app
-    const [catalog, { features: organizationFeatures, organizationToolPermissions }, harnessFeedback] = await Promise.all([
+    const [catalog, { features: organizationFeatures }, harnessFeedback] = await Promise.all([
       getCatalog<unknown>(internalApp, c.env),
       cachedOrganizationFeatureContext(organizationId, principal.userId),
       harnessFeedbackAvailable(principal),
@@ -77,7 +79,7 @@ export function registerAgentChatMcpRoutes<T extends { Variables: RequestIdVaria
       ...AGENT_CHAT_SOURCES,
       ...(organizationFeatures.conversationMentions ? ["remoteSession" as const] : []),
       ...(cloudCodingOn ? ["cloudCoding" as const] : []),
-      ...(organizationFeatures.personalAgents && organizationFeatures.agentSlackDm ? ["slackSendAsBot" as const] : []),
+      ...(organizationFeatures.personalAgents ? ["slackSendAsBot" as const] : []),
     ]
     const auditPrincipal = mcpAuditPrincipal({ organizationId, userId: principal.userId, memberId: member.orgMembershipId, credentialId: mcpPrincipalCredentialId(principal) })
     const artifactsEnabled = Boolean(organizationFeatures.personalAgents && env.appMcpServersEnabled)
@@ -91,8 +93,7 @@ export function registerAgentChatMcpRoutes<T extends { Variables: RequestIdVaria
       cloudCodingCaller,
       redirectUriBase,
       generatedArtifactViewsEnabled: env.generatedArtifactViewsEnabled,
-      organizationFeatures,
-      organizationToolPermissions,
+      organizationFeatures: await driveFeatures(organizationId, organizationFeatures),
       audit: auditPrincipal,
       usageSource: "agent",
       sourceKinds,
@@ -203,9 +204,9 @@ export function registerAgentChatMcpRoutes<T extends { Variables: RequestIdVaria
             ? bindMcpAppStorage({
               organizationId,
               appId: definition.app.appId,
+              revisionId: definition.app.revisionId,
               storage: definition.storage,
               memberId: identity.orgMembershipId,
-              enabled: organizationFeatures.artifactStorage,
             }).status
             : undefined
           return mcpAppLaunchResult({
@@ -266,12 +267,11 @@ export function registerAgentChatMcpRoutes<T extends { Variables: RequestIdVaria
         }
       }
       const resolveTools = (tools: Parameters<typeof resolveMcpAppTools>[1]) => resolveMcpAppTools(capabilityContext, tools)
-      const storageEnabled = organizationFeatures.artifactStorage
       registerAppBuilderTools({
         server,
         scopes,
         publicOrigin: redirectUriBase,
-        storage: storageEnabled,
+        storage: artifactStorageSupported,
         notifyCatalogChanged: () => { mcpAppsPromise = null },
         service: {
           prepare: (request) => appOperation(async () => {
@@ -282,19 +282,19 @@ export function registerAgentChatMcpRoutes<T extends { Variables: RequestIdVaria
           }),
           create: (request) => appOperation(async () => {
             const actorContext = await appActor()
-            return runMcpServiceAction("mcp_app.create", appAuditPrincipal(), null, () => createMcpApp({ ...request, context: actorContext, resolveTools, storageEnabled }))
+            return runMcpServiceAction("mcp_app.create", appAuditPrincipal(), null, () => createMcpApp({ ...request, context: actorContext, resolveTools }))
           }),
           update: (request) => appOperation(async () => {
             const actorContext = await appActor()
-            return runMcpServiceAction("mcp_app.update", appAuditPrincipal(), serviceAuditResourceId(request.appId), () => updateMcpApp({ ...request, context: actorContext, resolveTools, storageEnabled }))
+            return runMcpServiceAction("mcp_app.update", appAuditPrincipal(), serviceAuditResourceId(request.appId), () => updateMcpApp({ ...request, context: actorContext, resolveTools }))
           }),
-          read: (request) => appOperation(async () => readMcpApp({ ...request, context: await appActor(), storageEnabled })),
+          read: (request) => appOperation(async () => readMcpApp({ ...request, context: await appActor() })),
         },
         canOpen: async () => true,
         storageStatus: async (appId) => {
           const definition = await loadMcpAppServerDefinition({ ...appAccess, appId }).catch(() => null)
           return definition?.storage
-            ? bindMcpAppStorage({ organizationId, appId: definition.app.appId, storage: definition.storage, memberId: identity.orgMembershipId, enabled: storageEnabled }).status
+            ? bindMcpAppStorage({ organizationId, appId: definition.app.appId, revisionId: definition.app.revisionId, storage: definition.storage, memberId: identity.orgMembershipId }).status
             : undefined
         },
       })

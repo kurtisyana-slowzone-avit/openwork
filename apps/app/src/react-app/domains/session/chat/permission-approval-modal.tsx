@@ -1,12 +1,20 @@
 /** @jsxImportSource react */
-import { Check, ChevronRight, RefreshCcw, ShieldCheck } from "lucide-react";
-import { useMemo } from "react";
+import { ChevronRight, Lock, RefreshCcw, ShieldAlert, ShieldCheck } from "lucide-react";
+import { Fragment, useId, useMemo } from "react";
+import { z } from "zod";
+import { NativeCommandDecision } from "../surface/composer/native-command-access";
+import type { SessionComputerTarget } from "../surface/composer/use-session-computer";
 import type { RemoteSessionPending } from "@openwork/types/automations";
+import { computerToolCallSchema, type ComputerToolCall } from "@openwork/types/den/computers";
 
 import { ComposerApprovalActions, ComposerApprovalHeader, ComposerApprovalPanel } from "@/react-app/design-system/composer-approval-panel";
 import { Button } from "@/components/ui/button";
+import { parseFilename } from "@/components/tools/path";
 import { t } from "@/i18n";
 import type { PendingPermission } from "@/app/types";
+import { revealHidden, visiblePrivateValueText } from "../computer/private-value-why";
+
+import { ApprovalRequestDetails, connectorApprovalDescription } from "./connector-approval";
 
 type PermissionPresentation = {
   title: string;
@@ -28,7 +36,9 @@ type PermissionApprovalModalProps = {
   busy?: boolean;
 } & ({
   permission: PendingPermission;
+  computerTarget?: SessionComputerTarget;
   sourceTitle?: string;
+  permissionScope?: "once";
   respondPermission?: (requestID: string, reply: "once" | "always" | "reject", remember?: "always") => void;
   safeStringify?: (value: unknown) => string;
 } | {
@@ -58,11 +68,14 @@ export type FileSendPrompt = { kind: string; remember: Array<"session" | "always
 
 export function permissionFileSend(permission: PendingPermission): FileSendPrompt | null {
   const value = permission.metadata?.fileSend;
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const kind = "kind" in value && typeof value.kind === "string" ? value.kind : null;
-  const remember = "remember" in value && Array.isArray(value.remember) ? value.remember : null;
-  if (!kind || !remember) return null;
-  return { kind, remember: remember.flatMap(item => item === "session" || item === "always" ? [item] : []) };
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const kind = "kind" in value && typeof value.kind === "string" ? value.kind : null;
+    const remember = "remember" in value && Array.isArray(value.remember) ? value.remember : null;
+    if (kind && remember) {
+      return { kind, remember: remember.flatMap(item => item === "session" || item === "always" ? [item] : []) };
+    }
+  }
+  return permission.permission === "slack_upload_files" ? { kind: permission.permission, remember: [] } : null;
 }
 
 const fileSendTitleKeys: Record<string, string> = {
@@ -70,15 +83,22 @@ const fileSendTitleKeys: Record<string, string> = {
   drive_push_file: "session.file_send_title_drive_push",
   gmail_create_draft_with_attachments: "session.file_send_title_gmail_draft",
   outlook_create_draft_with_attachments: "session.file_send_title_outlook_draft",
+  slack_upload_files: "session.file_send_title_slack_upload",
 };
 
-function fileSendScope(metadata: Record<string, unknown>): string {
+function fileSendScope(metadata: Record<string, unknown>, kind: string): string {
   const paths = Array.isArray(metadata.paths) ? metadata.paths.filter(path => typeof path === "string") : [];
+  if (kind === "slack_upload_files") {
+    const target = typeof metadata.target === "string" ? metadata.target : "";
+    return [target, ...paths.map(parseFilename)].filter(Boolean).join("\n");
+  }
   const files = paths.length ? paths.join(", ") : typeof metadata.path === "string" ? metadata.path : "";
   return [files, metadata.target, metadata.connectionId].filter(value => typeof value === "string" && value.length > 0).join(" → ");
 }
 
 function readablePermissionLabel(permission: string): string {
+  if (permission === "switch_computer") return t("session.permission_switch_kind");
+  if (permission === "rename_computer") return t("session.permission_rename_kind");
   if (permission === "bash") return "Bash";
   if (permission === "drive_upload_file") return t("session.permission_kind_drive_upload");
   if (permission === "edit") return t("session.permission_kind_edit");
@@ -92,6 +112,8 @@ function readablePermissionLabel(permission: string): string {
 }
 
 function permissionCopy(permission: string): Pick<PermissionPresentation, "title" | "message"> {
+  if (permission === "switch_computer") return { title: t("session.permission_switch_kind"), message: t("composer.computer_picker_native_risk") };
+  if (permission === "rename_computer") return { title: t("session.permission_rename_kind"), message: t("session.permission_rename_computer_detail") };
   if (permission === "drive_upload_file") {
     return { title: t("session.permission_title_drive_upload"), message: t("session.permission_message_drive_upload") };
   }
@@ -136,6 +158,8 @@ function permissionTitle(permission: PendingPermission, title: string): string {
   const computer = typeof name === "string" ? name.trim() : "";
   if (!computer) return title;
   switch (permission.permission) {
+    case "switch_computer": return t("session.permission_switch_computer", { computer });
+    case "rename_computer": return t("session.permission_rename_computer", { computer });
     case "bash":
     case "shell": return t("session.permission_title_shell_on_computer", { computer });
     case "edit": return t("session.permission_title_edit_on_computer", { computer });
@@ -217,12 +241,13 @@ function describePermissionRequest(permission: PendingPermission): PermissionPre
   const fileSend = permissionFileSend(permission);
   if (fileSend) {
     const titleKey = fileSendTitleKeys[fileSend.kind];
+    const isSlackUpload = fileSend.kind === "slack_upload_files";
     return {
       title: titleKey ? t(titleKey) : t("session.file_send_title"),
-      message: t("session.file_send_message"),
+      message: isSlackUpload ? t("session.file_send_message_slack_upload") : t("session.file_send_message"),
       permissionLabel: t("session.file_send_label"),
       scopeLabel: t("session.scope_label"),
-      scopeValue: fileSendScope(permission.metadata ?? {}) || patterns[0] || t("session.permission_scope_empty"),
+      scopeValue: fileSendScope(permission.metadata ?? {}, fileSend.kind) || (isSlackUpload ? "" : patterns[0]) || t("session.permission_scope_empty"),
       isDoomLoop: false,
       note: fileSend.remember.includes("always") ? t("session.file_send_note_always")
         : fileSend.remember.includes("session") ? t("session.file_send_note_session")
@@ -230,11 +255,12 @@ function describePermissionRequest(permission: PendingPermission): PermissionPre
     };
   }
   const copy = permissionCopy(permission.permission);
+  const native = permission.permission === "shell" && permission.metadata?.nativeShell === true;
   const uploadPath = permission.permission === "drive_upload_file" && typeof permission.metadata?.path === "string"
     ? permission.metadata.path : null;
   return {
     title: copy.title,
-    message: copy.message,
+    message: native ? t(permission.metadata?.oneOff ? "session.permission_native_once" : "session.permission_native_shell") : copy.message,
     permissionLabel: readablePermissionLabel(permission.permission),
     scopeLabel: t("session.scope_label"),
     scopeValue: uploadPath
@@ -252,27 +278,169 @@ export function permissionCanRemember(permission: PendingPermission): boolean {
   return Array.isArray(permission.always) && permission.always.some(value => typeof value === "string" && value.length > 0);
 }
 
+function computerApprovalArguments(call: ComputerToolCall): PermissionDetail[] {
+  const field = (label: string, value: number | string | boolean | undefined) =>
+    value === undefined ? [] : [{ label, value: typeof value === "boolean" ? value ? "Yes" : "No" : String(value) }];
+  switch (call.tool) {
+    case "shell": return [{ label: t("session.permission_detail_command"), value: call.input.command }, ...field("Time limit (ms)", call.input.timeoutMs)];
+    case "read": return [...field("Start line", call.input.offset), ...field("Line limit", call.input.limit)];
+    case "write": return [{ label: "New file contents", value: call.input.content }];
+    case "edit": return [{ label: "Find text", value: call.input.oldString }, { label: "Replace with", value: call.input.newString }, ...field("Replace all matches", call.input.replaceAll)];
+    case "glob": return [{ label: "File name pattern", value: call.input.pattern }, ...field("Include hidden files", call.input.hidden), ...field("Result limit", call.input.limit)];
+    case "grep": return [{ label: "Search pattern", value: call.input.pattern }, ...field("Match literal text", call.input.literal),
+      ...field("Include files matching", call.input.include), ...field("Match case", call.input.caseSensitive), ...field("Result limit", call.input.limit)];
+  }
+}
+
+function cloudComputerApproval(permission: PendingPermission) {
+  const metadata = permission.metadata ?? {};
+  const prefix = "Computer action: ";
+  const description = typeof metadata.description === "string" ? metadata.description : "";
+  if (metadata.openworkChatComputer !== true && !description.startsWith(prefix)) return null;
+  const invalid = { title: "Computer action could not be verified", message: "The full action isn’t available. Deny it and ask for a more specific request.", details: [], incomplete: true };
+  if (!description.startsWith(prefix) || description.length >= 2000) return invalid;
+  let action: unknown;
+  try {
+    action = JSON.parse(description.slice(prefix.length));
+  } catch {
+    return invalid;
+  }
+  if (!action || typeof action !== "object" || !("computer" in action) || !("call" in action)) return invalid;
+  const { computer } = action;
+  const parsed = computerToolCallSchema.safeParse(action.call);
+  if (!parsed.success || typeof computer !== "string" || !computer.trim() || computer !== metadata.computer) return invalid;
+  const call = parsed.data;
+  const isShell = call.tool === "shell";
+  const path = isShell ? call.input.cwd : call.input.path;
+  const resource = isShell ? call.input.command : path;
+  if (permission.permission !== (call.tool === "write" ? "edit" : call.tool) || metadata.path !== path
+    || (isShell && metadata.command !== resource) || permission.patterns.length !== 1 || permission.patterns[0] !== resource) return invalid;
+  const preview = (value: string) => {
+    const clean = visiblePrivateValueText(value);
+    return clean.length > 72 ? `${clean.slice(0, 72)}…` : clean;
+  };
+  const file = preview(parseFilename(path) || path);
+  const target = preview(computer);
+  const text = {
+    read: { title: `Let the agent read ${file} on ${target}?`, message: "The agent receives the file contents." },
+    write: { title: `Write ${file} on ${target}?`, message: "This can overwrite existing content." },
+    edit: { title: `Replace text in ${file} on ${target}?`, message: "This changes the file." },
+    shell: { title: `Run a shell command in ${file} on ${target}?`, message: "The command can change files." },
+    glob: { title: `Let the agent find matching file names in ${file} on ${target}?`, message: "The agent receives the matching paths." },
+    grep: { title: `Let the agent search file contents in ${file} on ${target}?`, message: "The agent receives the matches." },
+  }[call.tool];
+  return {
+    ...text,
+    details: [{ label: "Computer", value: computer }, { label: t(isShell ? "session.permission_detail_cwd" : "session.permission_detail_path"), value: path }, ...computerApprovalArguments(call)],
+    incomplete: false,
+  };
+}
+
+const cloudToolActions = new Map([
+  ["use_personal_drive", "Allow this My Drive action"],
+  ["create_app", "Create an artifact"],
+  ["update_app", "Update an artifact"],
+  ["create_skill", "Create a private skill"],
+  ["update_skill", "Publish a new skill version"],
+]);
+
+function cloudAgentToolApproval(permission: PendingPermission) {
+  if (permission.permission !== "openwork.cloud.agent_tool") return null;
+  const name = permission.patterns.length === 1 ? permission.patterns[0] : null;
+  const action = name && cloudToolActions.get(name);
+  const title = action ? `${action}?` : "Allow this OpenWork request?";
+  const description = permission.metadata?.description;
+  if (typeof description !== "string" || !description.trim() || description.length >= 2000) {
+    return { title, message: "The full action isn’t available. Deny it and ask for a more specific request.", incomplete: true };
+  }
+  return { title, message: description, incomplete: false };
+}
+
+const nativeApprovalRequest = z.object({ version: z.string().min(1), nonce: z.uuid(), inspection: z.literal(true).optional() });
+
+function inspectionTitle(resources: string[], computer: string) {
+  const programs = new Set(resources.map(resource => resource.trim().split(/\s+/)[0]?.split("/").pop()?.toLowerCase()));
+  programs.delete("echo");
+  if (!programs.size) return null;
+  if (programs.size === 2 && programs.has("hostname") && programs.has("date")) return t("composer.native_name_time", { computer });
+  if (programs.size !== 1) return null;
+  const [program] = programs;
+  switch (program) {
+    case "hostname": return t("composer.native_hostname", { computer });
+    case "date": return t("composer.native_date", { computer });
+    case "ls": case "dir": return t("composer.native_list", { computer });
+    case "pwd": case "cd": case "chdir": return t("composer.native_folder", { computer });
+    case "id": case "whoami": return t("composer.native_user", { computer });
+    case "uname": case "ver": return t("composer.native_inspect", { computer });
+    default: return null;
+  }
+}
+
 export function PermissionApprovalPanel(props: PermissionApprovalModalProps) {
   const local = "permission" in props ? props : null;
   const remote = "remotePermission" in props ? props : null;
   const permission = local?.permission;
   const fileSend = permission ? permissionFileSend(permission) : null;
-  const canRemember = fileSend ? fileSend.remember.includes("session") : Boolean(permission && permissionCanRemember(permission));
-  const canAlways = fileSend?.remember.includes("always") === true;
+  const onceOnly = local?.permissionScope === "once";
+  const canRemember = !onceOnly && (fileSend ? fileSend.remember.includes("session") : Boolean(permission && permissionCanRemember(permission)));
+  const canAlways = !onceOnly && fileSend?.remember.includes("always") === true;
   const presentation = useMemo(() => permission ? describePermissionRequest(permission) : null, [permission]);
+  const note = !onceOnly || presentation?.isDoomLoop ? presentation?.note : null;
   const metadata = permission?.metadata ?? {};
   const hasMetadata = Object.keys(metadata).length > 0;
-  const Icon = presentation?.isDoomLoop ? RefreshCcw : ShieldCheck;
+  const computerApproval = onceOnly && permission ? cloudComputerApproval(permission) : null;
+  const connector = onceOnly && permission?.permission === "openwork.cloud.connector"
+    ? connectorApprovalDescription(typeof metadata.description === "string" ? metadata.description : "",
+      typeof metadata.command === "string" ? metadata.command : undefined, permission.patterns)
+    : null;
+  const agentTool = onceOnly && permission ? cloudAgentToolApproval(permission) : null;
+  const incomplete = connector?.incomplete || computerApproval?.incomplete || agentTool?.incomplete;
+  const titleId = useId();
+  const title = connector?.title ?? computerApproval?.title ?? agentTool?.title ?? (permission && presentation ? permissionTitle(permission, presentation.title) : remote?.remotePermission.title);
+  const Icon = incomplete ? Lock : connector?.external ? ShieldAlert : presentation?.isDoomLoop ? RefreshCcw : ShieldCheck;
+  const native = !onceOnly && permission?.permission === "shell" && metadata.nativeShell === true;
+  const request = native ? nativeApprovalRequest.safeParse(metadata.nativeApproval).data : undefined;
+  const disabled = props.busy || !(remote || local?.respondPermission) || (native && local?.computerTarget?.pending);
   const respond = (decision: "once" | "reject") => {
+    if (decision === "once" && incomplete) return;
     if (remote) remote.onDecision(decision);
     else if (local) local.respondPermission?.(local.permission.id, decision);
   };
 
+  if (native && permission && presentation && typeof metadata.command === "string" && permission.patterns.includes(metadata.command)) {
+    const computer = typeof metadata.computer === "string" ? metadata.computer.replace(/ · Native shell$/, "") : "";
+    const inspection = request?.inspection && computer && !metadata.cwd ? inspectionTitle(permission.patterns, computer) : null;
+    const question = inspection ?? (computer ? t("composer.native_run", { computer }) : title);
+    const command = <pre tabIndex={0} dir="ltr" className="max-h-40 overflow-auto rounded-lg bg-background/80 px-3 py-2 font-mono text-xs leading-5 whitespace-pre-wrap wrap-anywhere ring-1 ring-border">{revealHidden(metadata.command).parts}</pre>;
+    return <ComposerApprovalPanel data-permission-approval="" role="group" aria-labelledby={titleId}>
+      <div className="max-h-[55dvh] space-y-2 overflow-y-auto px-3 py-3">
+        <div className="flex items-center gap-2 text-sm font-medium text-dls-text" id={titleId}>
+          <ShieldCheck aria-hidden="true" size={16} className="shrink-0 text-muted-foreground" /><span className="wrap-anywhere">{question}</span>
+        </div>
+        {local?.sourceTitle ? <div className="text-xs text-amber-11">{t("session.permission_requested_by", { session: local.sourceTitle })}</div> : null}
+        {inspection ? <details className="group">
+          <summary className="flex w-fit cursor-pointer list-none items-center gap-1 text-xs text-muted-foreground hover:text-foreground group-open:mb-2">
+            {t("composer.native_show")}<ChevronRight size={12} className="group-open:rotate-90" />
+          </summary>{command}
+        </details> : <>
+          {command}
+          {permission.patterns.length > 1 ? <div className="max-h-24 overflow-auto text-xs whitespace-pre-wrap wrap-anywhere text-muted-foreground">
+            {permission.patterns.filter(item => item !== metadata.command).map((item, i) => <div key={i}>{revealHidden(item).parts}</div>)}
+          </div> : null}
+          <p className="text-xs leading-4 text-muted-foreground">{presentation.message}</p>
+        </>}
+        <NativeCommandDecision target={local?.computerTarget} request={request} disabled={disabled} respond={respond} />
+      </div>
+    </ComposerApprovalPanel>;
+  }
+
   return (
-    <ComposerApprovalPanel data-permission-approval="">
-      <ComposerApprovalHeader stacked={canAlways} icon={<Icon size={16} strokeWidth={1.9} />}
-        title={permission && presentation ? permissionTitle(permission, presentation.title) : remote?.remotePermission.title}
-        actions={<ComposerApprovalActions disabled={props.busy || !(remote || local?.respondPermission)}
+    <ComposerApprovalPanel data-permission-approval="" role={onceOnly ? "group" : undefined} aria-labelledby={onceOnly ? titleId : undefined}>
+      <ComposerApprovalHeader stacked={canAlways} icon={<Icon className={connector?.external && !incomplete ? "text-amber-11" : undefined} size={16} strokeWidth={1.9} />}
+        title={onceOnly ? <span id={titleId} className="wrap-anywhere">{title}</span> : title}
+        actions={incomplete ? (
+          <Button type="button" variant="outline" size="sm" disabled={disabled} onClick={() => respond("reject")}>{t("session.deny")}</Button>
+        ) : <ComposerApprovalActions disabled={disabled}
           onDeny={() => respond("reject")} onAllowOnce={() => respond("once")}>
             {canRemember ? (
               <Button
@@ -282,7 +450,6 @@ export function PermissionApprovalPanel(props: PermissionApprovalModalProps) {
                 onClick={() => local?.respondPermission?.(local.permission.id, "always")}
                 disabled={props.busy || !(remote || local?.respondPermission)}
               >
-                <Check data-icon="inline-start" />
                 {fileSend ? t("session.file_send_allow_chat") : t("session.allow_for_session")}
               </Button>
             ) : null}
@@ -294,12 +461,15 @@ export function PermissionApprovalPanel(props: PermissionApprovalModalProps) {
                 onClick={() => local?.respondPermission?.(local.permission.id, "always", "always")}
                 disabled={props.busy || !(remote || local?.respondPermission)}
               >
-                <ShieldCheck data-icon="inline-start" />
                 {t("session.file_send_allow_always")}
               </Button>
             ) : null}
         </ComposerApprovalActions>}>
-        <div>{presentation?.message ?? remote?.remotePermission.detail}</div>
+        {connector ? <>
+          {incomplete ? <p>The full action isn’t available. Ask for a shorter or more specific request.</p> : null}
+          <ApprovalRequestDetails details={connector.details} />
+        </> : agentTool ? <p className="whitespace-pre-wrap wrap-anywhere">{agentTool.message}</p>
+          : <div>{computerApproval?.message ?? presentation?.message ?? remote?.remotePermission.detail}</div>}
               {local?.sourceTitle ? (
                 <div
                   data-permission-source="child-session"
@@ -313,19 +483,38 @@ export function PermissionApprovalPanel(props: PermissionApprovalModalProps) {
                   {t("session.remote_answer_permission_on", { computer: remote.computer })}
                 </div>
               ) : null}
-              {presentation?.note ? (
-                <div className="mt-1 text-[12px] leading-5 text-dls-secondary">{presentation.note}</div>
+              {note ? (
+                <div className="mt-1 text-[12px] leading-5 text-dls-secondary">{note}</div>
+              ) : null}
+              {onceOnly && !connector ? (
+                <div className="mt-1 text-[12px] leading-5 text-dls-secondary">
+                  {typeof metadata.caution === "string" && metadata.caution
+                    ? `OpenWork paused because this can ${metadata.caution}. Your answer applies only to this request.`
+                    : "Cloud approvals apply only to this request."}
+                </div>
               ) : null}
       </ComposerApprovalHeader>
 
         {remote?.remotePermission.command ? (
           <pre className="mx-4 mb-3 max-h-32 overflow-auto whitespace-pre-wrap wrap-anywhere rounded-lg bg-dls-hover/45 px-3 py-2 text-[12px] leading-5 text-dls-text">{remote.remotePermission.command}</pre>
         ) : null}
-        {presentation ? (
+        {computerApproval?.details.length ? (
+          <dl tabIndex={0} aria-label={t("session.details_label")} className="max-h-[30dvh] space-y-2 overflow-y-auto border-t border-dls-border px-4 py-3 text-xs focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
+            {computerApproval.details.map(({ label, value }) => (
+              <div key={label}>
+                <dt className="font-medium text-dls-text">{label}</dt>
+                <dd><code dir="ltr" className="block whitespace-pre-wrap wrap-anywhere">
+                  {value ? value.split("\n").map((line, index) => <Fragment key={index}>{index > 0 ? "\n" : null}{revealHidden(line).parts}</Fragment>) : "Empty text"}
+                </code></dd>
+              </div>
+            ))}
+          </dl>
+        ) : null}
+        {presentation && !computerApproval && !connector && !agentTool ? (
         <div className="border-t border-dls-border px-4 py-3">
           <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
             <div>
-              <div className="text-[10px] font-semibold uppercase tracking-[0.16em] text-dls-secondary">
+              <div className="text-xs font-medium text-dls-secondary">
                 {t("session.permission_label")}
               </div>
               <div className="mt-1 font-mono text-[12px] leading-5 text-dls-text">
@@ -333,10 +522,10 @@ export function PermissionApprovalPanel(props: PermissionApprovalModalProps) {
               </div>
             </div>
             <div>
-              <div className="text-[10px] font-semibold uppercase tracking-[0.16em] text-dls-secondary">
+              <div className="text-xs font-medium text-dls-secondary">
                 {presentation.scopeLabel}
               </div>
-              <div title={presentation.scopeValue} className="mt-1 truncate rounded-lg border border-dls-border bg-dls-hover/55 px-2.5 py-1.5 font-mono text-[12px] leading-5 text-dls-text">
+              <div title={presentation.scopeValue} className={`mt-1 max-h-36 overflow-y-auto wrap-anywhere text-sm leading-5 text-dls-text ${fileSend?.kind === "slack_upload_files" ? "whitespace-pre-line" : "whitespace-pre-wrap"}`}>
                 {presentation.scopeValue}
               </div>
             </div>

@@ -21,8 +21,8 @@
   "seo": {
     "metatags": {
       "og:image": "https://openworklabs.com/docs/images/openwork-social.png",
-      "og:image:alt": "OpenWork — Your AI workspace. Without vendor lock-in.",
-      "twitter:image:alt": "OpenWork — Your AI workspace. Without vendor lock-in."
+      "og:image:alt": "OpenWork — Frontier Lab UX. Without the lock-in.",
+      "twitter:image:alt": "OpenWork — Frontier Lab UX. Without the lock-in."
     }
   },
   "api": {
@@ -102,14 +102,24 @@
             ]
           },
           {
+            "group": "Work in chat",
+            "pages": [
+              "start-here/do-work-with-it/workflows",
+              "start-here/do-work-with-it/side-chats",
+              "start-here/do-work-with-it/dictate-messages",
+              "start-here/do-work-with-it/keyboard-shortcuts",
+              "start-here/do-work-with-it/cross-chat-memory",
+              "start-here/do-work-with-it/persistent"
+            ]
+          },
+          {
             "group": "Do work with it",
             "pages": [
               "start-here/do-work-with-it/control-the-browser",
               "start-here/do-work-with-it/use-desktop-apps",
-              "start-here/do-work-with-it/cross-chat-memory",
-              "start-here/do-work-with-it/work-with-excel-workbooks",
-              "start-here/do-work-with-it/workflows",
-              "start-here/do-work-with-it/automations"
+              "start-here/do-work-with-it/use-your-other-computers",
+              "start-here/do-work-with-it/automations",
+              "start-here/do-work-with-it/work-with-excel-workbooks"
             ]
           },
           {
@@ -162,6 +172,24 @@
         ]
       },
       {
+        "tab": "Extensions",
+        "pages": [
+          "extensions/overview",
+          "extensions/ui",
+          "extensions/backend",
+          "extensions/build",
+          "extensions/services",
+          "extensions/workspaces",
+          "extensions/realtime",
+          "extensions/live-services",
+          "extensions/computer-services",
+          "extensions/install",
+          "extensions/model-behaviors",
+          "extensions/persistent",
+          "extensions/security"
+        ]
+      },
+      {
         "tab": "Integrations",
         "pages": [
           "integrations/overview",
@@ -210,22 +238,34 @@
               "ai-gateway/overview",
               "ai-gateway/openwork-models",
               "ai-gateway/users-and-teams",
+              "ai-gateway/auto-model-routing",
+              "ai-gateway/how-requests-flow",
+              "ai-gateway/compare-litellm-bifrost"
+            ]
+          },
+          {
+            "group": "Use it in other tools",
+            "pages": [
               "ai-gateway/third-party-tools",
               "ai-gateway/cursor",
               "ai-gateway/claude-code",
               "ai-gateway/claude-desktop",
               "ai-gateway/codex",
-              "ai-gateway/codex-desktop",
+              "ai-gateway/codex-desktop"
+            ]
+          },
+          {
+            "group": "Connect a provider",
+            "pages": [
               "ai-gateway/provider-support",
-              "ai-gateway/compare-litellm-bifrost",
-              "ai-gateway/litellm",
-              "ai-gateway/truefoundry",
-              "ai-gateway/truefoundry-too-many-tokens",
-              "ai-gateway/how-requests-flow",
-              "ai-gateway/auto-model-routing",
               "ai-gateway/google-agent-platform",
               "ai-gateway/amazon-bedrock",
-              "ai-gateway/microsoft-foundry"
+              "cloud/security-controls/bedrock-guardrails",
+              "ai-gateway/microsoft-foundry",
+              "ai-gateway/litellm",
+              "ai-gateway/litellm-company-sso",
+              "ai-gateway/truefoundry",
+              "ai-gateway/truefoundry-too-many-tokens"
             ]
           },
           {
@@ -273,6 +313,7 @@
               "model-context-protocol/opencode",
               "model-context-protocol/claude-code",
               "model-context-protocol/codex",
+              "model-context-protocol/claude-and-chatgpt-connector",
               "model-context-protocol/claude-desktop",
               "model-context-protocol/chatgpt",
               "model-context-protocol/cursor",
@@ -379,6 +420,12 @@
             ]
           },
           {
+            "group": "Command reference",
+            "pages": [
+              "cloud/cli/notify"
+            ]
+          },
+          {
             "group": "Alpha commands",
             "pages": [
               "cloud/cli/computers",
@@ -399,6 +446,7 @@
             "group": "Overview",
             "pages": [
               "start-here/self-host",
+              "self-host/phased-rollout",
               "self-host/evaluate-with-docker-compose"
             ]
           },
@@ -429,6 +477,8 @@
               "self-host/gateway",
               "self-host/gateway-upgrade",
               "self-host/workbot-kubernetes",
+              "self-host/runner-workerd",
+              "self-host/sandbox-link",
               "self-host/scale-kubernetes",
               "self-host/declarative-configuration",
               "self-host/export-import-configuration",
@@ -528,6 +578,10 @@
     {
       "source": "/cli",
       "destination": "/cloud/cli"
+    },
+    {
+      "source": "/start-here/persistent",
+      "destination": "/start-here/do-work-with-it/persistent"
     }
   ],
   "errors": {

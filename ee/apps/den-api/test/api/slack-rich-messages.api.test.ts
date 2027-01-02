@@ -3,6 +3,7 @@
  * (evals/packages/open-workplace/src/workshop.mjs), which checks blocks against Slack's documented limits.
  *
  *   agent ─ MCP execute_capability slack_send_as_bot ─▶ Den ─ chat.postMessage (blocks) ─▶ sample Slack page
+ *   a chart ─ data_visualization block, or a table when it is past Slack's limits ─▶ drawn on the member's page
  *   member presses a choice ─ signed interaction ─▶ Den ─▶ queued as their next request, buttons replaced
  */
 import assert from "node:assert/strict"
@@ -18,7 +19,9 @@ after(() => den.close())
 const { db } = await import("../../src/db.js")
 const { and, eq } = await import("@openwork-ee/den-db/drizzle")
 const { MemberTable, SlackAssistantEventTable, SlackAssistantIdentityTable } = await import("@openwork-ee/den-db/schema")
-const { normalizeDenTypeId } = await import("@openwork-ee/utils/typeid")
+const { automationRunScope } = await import("../../src/mcp/workbot-turn-limits.js")
+const { mintHeadlessRunMcpToken } = await import("../../src/mcp/headless-run-token-mint.js")
+const { createDenTypeId, normalizeDenTypeId } = await import("@openwork-ee/utils/typeid")
 const { getInstallation } = await import("../../src/slack-assistant/repository.js")
 const { slackClient } = await import("../../src/slack-assistant/protocol.js")
 const { processSlackEvent } = await import("../../src/slack-assistant/worker.js")
@@ -110,19 +113,7 @@ const REPORT = {
   ],
 }
 
-test("with the feature off the agent is offered text only and components are refused", async () => {
-  assert.deepEqual(await offered(), ["channelId", "target", "text", "threadTs"])
-  const refused = await send(REPORT)
-  assert.equal(field(refused.body, "error"), "invalid_capability_arguments", refused.raw)
-  const plain = await send({ target: "me", text: "Plain note" })
-  assert.equal(field(plain.body, "sent"), true, plain.raw)
-  const page = await averyBrowser.slackPage()
-  assert.match(page, /Plain note/)
-  assert.doesNotMatch(page, /<div class="bk-table">/)
-})
-
-test("with the feature on the same call arrives as a header, a real table, a context line and a button", async () => {
-  assert.equal((await den.setFeature(orgId, "slackRichMessages", true)).status, 200)
+test("Cloud offers Slack components without setup and delivers a header, a real table, a context line and a button", async () => {
   assert.deepEqual(await offered(), ["channelId", "components", "target", "text", "threadTs"])
   const sent = await send(REPORT)
   assert.equal(field(sent.body, "sent"), true, sent.raw)
@@ -138,6 +129,73 @@ test("with the feature on the same call arrives as a header, a real table, a con
   assert.equal(field(raw.body, "error"), "invalid_capability_arguments", raw.raw)
   const twice = await send(REPORT)
   assert.equal(field(twice.body, "error"), "duplicate_message", twice.raw)
+})
+
+test("an Automation delivers both scorecard tables in one post as the member", async () => {
+  const installation = await installed()
+  const bot = slackClient(installation.botToken, fetch, `${workplace}/slack/teams/${installation.teamId}/api`)
+  const member = await slackUserOf(avery)
+  const channel = text(field(await bot("conversations.open", { users: member }), "channel", "id"), "channel")
+  const { token } = await mintHeadlessRunMcpToken({
+    organizationId: orgId, userId: avery.userId, scopes: [automationRunScope(createDenTypeId("automationRun"))],
+  })
+  const message = [
+    "Daily replies",
+    "| Metric | East | West |",
+    "| --- | ---: | ---: |",
+    "| Replies | — | ≥1 |",
+    "| People | ≥10 | 23 |",
+    "",
+    "Weekly reach",
+    "| Region | Trend | Change |",
+    "| --- | --- | ---: |",
+    "| East | ▇▇▇ | +31% |",
+    "| West | ▇ | -9% |",
+    "Coverage is partial.",
+  ].join("\n")
+  const sent = await den.callMcpTool(token, "execute_capability", {
+    name: `mcp:${connectionId}:slack_send_message`, body: { channel_id: channel, message },
+  })
+  assert.equal(sent.isError, false, sent.raw)
+  const history = await bot("conversations.history", { channel, oldest: "0" })
+  const posts = list(history.messages).filter((post) => String(post.text).includes("Daily replies"))
+  assert.equal(posts.length, 1)
+  assert.equal(posts[0]?.user, member)
+  const page = await averyBrowser.slackPage()
+  assert.match(page, /Daily replies<br><pre>Metric   East  West\nReplies     —    ≥1\nPeople    ≥10    23<\/pre>/)
+  assert.match(page, /Weekly reach<br><pre>Region  Trend  Change\nEast    ▇▇▇      \+31%\nWest    ▇         -9%<\/pre><br>Coverage is partial\./)
+  assert.doesNotMatch(page, /\| ---|\| Replies \|/)
+  assert.doesNotMatch(await rileyBrowser.slackPage(), /Daily replies/)
+
+  const example = "Copy this example\n| A | B |\n| --- | --- |\n| 1 | 2 |"
+  const manual = await den.callMcpTool(averyAgent, "execute_capability", {
+    name: `mcp:${connectionId}:slack_send_message`, body: { channel_id: channel, message: example },
+  })
+  assert.equal(manual.isError, false, manual.raw)
+  const latest = await bot("conversations.history", { channel, limit: 1 })
+  assert.equal(list(latest.messages)[0]?.text, example, "manual sends keep the original message")
+})
+
+test("a chart arrives drawn, and one past Slack's limits arrives as a table with every number", async () => {
+  const rileyAgent = await den.mintMcpToken(riley, orgId)
+  const send = (body: Record<string, unknown>) => den.callMcpTool(rileyAgent, "execute_capability", { name: "slack_send_as_bot", body })
+  const weeks = ["Nov 2", "Nov 9", "Nov 16", "Nov 23"]
+  const chart = { type: "chart", kind: "line", title: "Weekly active users", categories: weeks, series: [{ name: "Users", values: [1180, 1240, 1315, 1402] }], yLabel: "Active users" }
+  const sent = await send({ target: "me", text: "Active users are up 19% in four weeks.", components: [chart] })
+  assert.equal(field(sent.body, "sent"), true, sent.raw)
+  const drawn = await rileyBrowser.slackPage()
+  assert.match(drawn, /<figure class="bk-chart" data-chart="line"><figcaption>Weekly active users<\/figcaption><svg /)
+  assert.equal((drawn.match(/<figure class="bk-chart"/g) ?? []).length, 1)
+
+  const days = Array.from({ length: 24 }, (_, index) => `Day ${index + 1}`)
+  const long = await send({ target: "me", text: "Signups by day.", components: [{ type: "chart", kind: "bar", title: "Signups by day", categories: days, series: [{ name: "Signups", values: days.map((_, index) => 40 + index) }] }] })
+  assert.equal(field(long.body, "sent"), true, long.raw)
+  const tabled = await rileyBrowser.slackPage()
+  assert.equal((tabled.match(/<figure class="bk-chart"/g) ?? []).length, 1, "twenty-four points is past Slack's twenty: no second chart")
+  assert.match(tabled, /<td[^>]*>Day 24<\/td><td[^>]*>63<\/td>/)
+
+  const lopsided = await send({ target: "me", text: "x", components: [{ ...chart, series: [{ name: "Users", values: [1, 2] }] }] })
+  assert.equal(field(lopsided.body, "error"), "invalid_capability_arguments", lopsided.raw)
 })
 
 async function installed() {
@@ -221,21 +279,6 @@ test("a choice is acknowledged at once, then answered only by the member it was 
   await post(press(averySlackId, "Send it"))
   assert.equal(await settlePresses(), 1)
   assert.equal((await requests()).length, before + 1, "pressing again later starts nothing new")
-})
-
-test("a question already in Slack starts nothing after the feature is turned off, and works again when it is back on", async () => {
-  const { averySlackId, press, post } = await ask("The reply to Lee is drafted.")
-  const before = (await requests()).length
-  assert.equal((await den.setFeature(orgId, "slackRichMessages", false)).status, 200)
-  assert.equal((await post(press(averySlackId, "Send it"))).status, 200)
-  assert.equal(await settlePresses(), 1)
-  assert.equal((await requests()).length, before, "off: the press starts nothing")
-  assert.match(await averyBrowser.slackPage(), BUTTON, "and the question is left as it was")
-
-  assert.equal((await den.setFeature(orgId, "slackRichMessages", true)).status, 200)
-  assert.equal((await post(press(averySlackId, "Send it"))).status, 200)
-  assert.equal(await settlePresses(), 1)
-  assert.equal((await requests()).length, before + 1)
 })
 
 async function slackUserOf(person: Session) {

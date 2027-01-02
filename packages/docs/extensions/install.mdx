@@ -1,0 +1,392 @@
+---
+title: "Install an extension for your organization"
+sidebarTitle: "Install on Desktop and Web"
+description: "Review a versioned React bundle, connect an optional backend and roll it out to signed-in members."
+---
+
+<Warning>
+  **Alpha.** The `openworkModules` feature is off by default on Cloud and self-hosted Den. Native React runs with the privileges of the signed-in page. Approve code you would trust in the application itself. Read [Security](/extensions/security) first.
+</Warning>
+
+A trusted administrator installs one approved release in Den. Assigned members see it within a minute, without a restart. The host supplies React and the public OpenWork UI SDK. Members need no checkout, local preview server or extension process.
+
+Both clients need a build with the organization loader and the same supported UI ABI. Use a regular host build without a fixed `OPENWORK_UI_RELEASE`. Self-hosted operators also deploy the matching Den API and database migrations. Access requires an active member session and the effective feature grant. Installation and withdrawal require a recent sign-in by an organization owner or administrator with `agent_permissions.manage`.
+
+## Try a UI-only installation
+
+Start with the [checkout prerequisites](/extensions/overview#set-up-the-examples). Create an empty directory named `team-home` with these two files.
+
+<CodeGroup>
+```json openwork.json
+{
+  "id": "team-home",
+  "name": "Team home",
+  "version": "1.0.0",
+  "client": "client.tsx",
+  "permissions": [],
+  "requiredPermissions": []
+}
+```
+
+```tsx client.tsx
+import { useState } from "react"
+import type { ClientExports, PageProps } from "@openwork/ui/modules"
+
+function Home({ Button, close }: PageProps) {
+  const [count, setCount] = useState(0)
+  return <section style={{ padding: 32 }}>
+    <Button label="Count" onClick={() => setCount(n => n + 1)}>Count {count}</Button>
+    <Button label="Back to chat" onClick={close}>Back to chat</Button>
+  </section>
+}
+
+export const sidebar = {
+  top: { label: "Team home", href: "@home", icon: "notebook" }
+} satisfies ClientExports["sidebar"]
+export const content = {
+  "@home": { label: "Team home", render: Home }
+} satisfies ClientExports["content"]
+```
+</CodeGroup>
+
+Keep feature groups in local JS, JSX, TS or TSX files. The compiler allows static imports of those files, React, its JSX runtime, React DOM, `@openwork/ui/modules`, the generated `openwork:backend` client and the [shared workspace hooks](/extensions/workspaces) with `workspace.read`. Typecheck your source separately. ABI 1 uses one self-contained ES module of at most 768 KiB for members. An optional separate [guest entry](/extensions/workspaces#invite-someone-to-one-app) runs in a sandboxed frame. The guest build accepts React, local source and type-only imports. Check the separate guest checksum and both code entries. Each is limited to 768 KiB. The complete JSON release must fit in 1 MiB.
+
+Build in the checkout. Use the following commands from the repository root in one shell.
+
+```sh
+cli=packages/cli/bin/openwork.mjs
+out="$(mktemp -d)"
+node "$cli" extensions build ./team-home --out "$out/release.json"
+node "$cli" extensions review "$out/release.json" --json
+node -p 'require(process.argv[1]).client.code' "$out/release.json"
+```
+
+Read the generated code as well as the source, permissions, ID and version. The **release digest** covers the entire release including the optional backend. The client hash only covers JavaScript. A digest verifies content, so authenticate the publisher separately.
+
+### Start and control a Cloud chat
+
+In [Swarm Office](https://github.com/different-ai/openwork/tree/dev/examples/modules/swarm-office), each brief opens a separate private conversation. Build and install that folder as above. Add a `sessions` purpose to `openwork.json`, for example `"sessions": "Send the selected brief as the first message."` Review it alongside the client code. The member needs Desktop or the OpenWork Web `/session` shell, the assigned release, Cloud chats enabled and OpenWork Web access.
+
+Call the optional `PageProps.sessions` to start and control chats. Save the returned reference **before** opening the chat:
+
+```tsx
+if (!sessions) return
+const { ref } = await sessions.create({
+  requestId: "interviews", title: "Interview guide",
+  prompt: "Draft five questions for an interview with a video editor."
+})
+localStorage.setItem(`office:${sessions.storageKey}:interviews`, ref)
+await sessions.open(ref)
+```
+
+`sessions.create({ requestId?, title, prompt?, computerId? })` starts a private Cloud chat and shows the title, optional first message and computer label for confirmation. Omit `prompt` to create an empty chat, or omit `requestId` to generate a one-off ID. When computer selection is enabled, `sessions.computers()` lists the member’s eligible Cloud chat computers (or `[]` when disabled); pass a selected `computerId` to `create`, or omit it to use the default.
+
+`sessions.open(ref)` reopens the native conversation, and `sessions.find(requestId)` recovers a previously created chat’s `ref` across devices or after cleared local storage. Save the opaque `ref` as the chat link in per-member state; if opening fails, surface the error rather than automatically creating a replacement. Request IDs are scoped to the organization, member and extension across release updates.
+
+Call `sessions.send(ref, { requestId?, prompt, delivery? })` to send a follow-up (pass `delivery: "queue"` or `"steer"` when a run is already active), or `sessions.stop(ref)` to stop an active run. Pass a stable `requestId` when you want retries to be idempotent.
+
+Use `sessions.get(ref)` to read a structured summary and `sessions.subscribe(ref, onState, { onError? })` to watch for live updates. The summary reports `status` (`idle`, `working`, `needs_input` or `error`), `waitingFor`, `latestStep`, `computerId`, optional `questionCount` and `errorCode`, never a transcript. Pass `{ includeFinalText: true }` to `get` or `subscribe` to receive the last assistant answer (up to 20,000 characters) as `finalText` when that extension chat is idle. Disclose this in your sessions description. Call the function returned by `subscribe` when the view no longer needs updates. Watching a chat does not delay an extension update. If one is approved while the page is open, the watch ends and `onError` asks the member to update.
+
+`sessions.agents()` lists accessible Personal Agents with their IDs and summaries, or returns `[]` when Personal Agents are off. Use `sessions.ask(agentId, { message, requestId? })` with the exact ID returned by `sessions.agents()`, not a display name. The agent runs under its own brief, memory and permissions.
+
+Keep Goals, Missions or Kanban cards in extension state and let native Cloud chats own durable execution and conversation history. Tool permissions stay with the native chat or Personal Agent; the extension does not gain an agent identity, agent-callable tool or local service. Removing access blocks the extension, not the member’s existing conversation. As with all installed React clients, approval is a user interaction, not a sandbox for untrusted code.
+
+### Guide Mac permission setup
+
+Use `openwork:permissions` only to help the person set up OpenWork Computer Use on the local Mac. It does **not** give the extension a screenshot, accessibility tree, keyboard or pointer access. To request an actual video or audio track, use the media API instead. Never request Accessibility or Screen Recording just to record audio.
+
+```json
+{
+  "systemPermissions": {
+    "accessibility": "Check that Computer Use can interact with the controls of an approved app.",
+    "screenRecording": "Check that Computer Use can see an approved app window."
+  }
+}
+```
+
+```ts
+import { available, request } from "openwork:permissions"
+
+async function onSetupClick(signal: AbortSignal) {
+  if (!available("accessibility")) return "Open this in OpenWork for Mac."
+  const result = await request("accessibility", { signal })
+  return result.ok ? "Accessibility verified" : result.message
+}
+```
+
+`available` indicates platform and declaration support only. Each `request` needs a user action. If the permission is already on, it succeeds without a prompt. Otherwise one guide names the signed helper to turn on, watches for the change and closes itself. The person can cancel at any point. A fresh check of the same local target must confirm the requested permission; opening Settings never counts as success. System grants belong to the helper, persist after closing the guide and can be removed in Privacy & Security. Every computer action still needs the normal Computer Use authorization. No remote, guest, reset or silent grant API is exposed.
+
+### Ask for media access
+
+For trusted, installed member clients, declare each optional source and its purpose in `openwork.json`. Include where the data goes. The release digest covers the wording. Installing the release does **not** grant device access.
+
+```json
+{
+  "media": {
+    "microphone": "Transcribe your voice on this device.",
+    "appAudio": "Transcribe all windows of your chosen app on this device. No video is saved."
+  }
+}
+```
+
+Call `request` from a click, before awaiting other work. OpenWork shows the reviewed name, scope and purpose the first time, then remembers the answer on this device for that member, source and approved release. A new release asks again, and the camera asks every time. Tabs, apps and screens always go through their picker. The OS or browser may ask separately. Each successful request returns one track, a release function and an abort signal. Do not clone tracks. Keep Stop available while sharing, even after navigating away. Release on teardown or use your own abort signal. Stopping one source does not release another.
+
+```ts
+import { available, request } from "openwork:media"
+
+async function onChooseApp(signal: AbortSignal) {
+  if (!available("appAudio")) return "App audio needs a compatible Mac."
+  const capture = await request("appAudio", { signal })
+  if (!capture.ok) return capture.message
+  try {
+    await transcribe(capture.stream, capture.signal)
+  } finally {
+    capture.release()
+  }
+}
+```
+
+| Source | Where | What the extension receives |
+| --- | --- | --- |
+| `microphone` | Web and Desktop | Audio input only |
+| `camera` | Supported browsers | Camera video only |
+| `screen` | Supported browsers | Video only from the user's picker selection |
+| `tabAudio` | Browsers that identify the shared tab | One tab's audio. The required video track is stopped before delivery. |
+| `appAudio` | Compatible Mac Desktop, macOS 15.2+ | Audio from one application selected in the system picker, including its other windows. No screen track or system-wide fallback. |
+
+`available` reports declared platform support, not authorization. A request can return `undeclared`, `unsupported`, `gesture`, `busy`, `cancelled`, `denied`, `missing`, `unavailable` or `revoked`. Do not retry automatically. Losing the activation releases current grants and cancels pending requests; some OS pickers can stay visible, but late tracks are discarded. Use a session hold for background work. This API is a consent flow for trusted code, **not a sandbox**: review full-page client code for raw device calls, copied streams and network destinations. Guest and backend entries cannot import this peer.
+
+### Start with one tester
+
+Sign in with your [CLI profile](/cloud/cli). Choose a test organization from `org list`. Enter its immutable ID and the release digest you reviewed. Pick a member from the directory. The dry run shows the version, requested permissions and resolved audience. Check the membership ID before installing.
+
+```sh
+node "$cli" auth whoami
+node "$cli" org list
+printf 'Organization ID > '
+read -r org
+printf 'Reviewed release digest > '
+read -r approved
+node "$cli" members list --org "$org"
+printf 'Test membership ID > '
+read -r tester
+node "$cli" extensions install "$out/release.json" --org "$org" --approve "$approved" --members "$tester" --dry-run
+node "$cli" extensions install "$out/release.json" --org "$org" --approve "$approved" --members "$tester"
+node "$cli" extensions audience team-home --org "$org"
+```
+
+As the tester, wait up to a minute for **Team home** to appear in the sidebar. Open it and press **Count**. Check that **Back to chat** returns to your conversation. An administrator outside the pilot can manage it. An excluded teammate should see only the usual controls.
+
+### Change who can use it
+
+Use a comma-separated list of membership IDs, exact names or email addresses. A name must identify one active member. Assignment never invites anyone, enables the alpha or grants member permissions.
+
+```sh
+printf 'Another test member > '
+read -r colleague
+node "$cli" extensions audience team-home --org "$org" --add "$colleague" --dry-run
+node "$cli" extensions audience team-home --org "$org" --add "$colleague"
+node "$cli" extensions audience team-home --org "$org" --remove "$colleague"
+```
+
+- Use `--members` to replace a selection. Use `--none` to pause the entire pilot while keeping the release installed.
+- Use `--everyone` only for a deliberate organization-wide assignment. This includes future members. Switch back to `--members` to narrow it again.
+- The same choices apply to the first installation. An empty selection always means nobody. Changing the audience leaves the release revision and other testers' pages intact.
+- Den checks access on each call and before returning the result. An open client removes stale pages on revalidation. Work already performed by a service cannot be undone by withdrawing access.
+
+### Check a missing page
+
+Run `node "$cli" extensions why team-home --org "$org"` in the affected member’s CLI session. This checks that person's access without revealing other assignments.
+
+| What you see | What to check |
+| --- | --- |
+| No assignment | Verify the account, organization and extension ID with an administrator. |
+| Feature unavailable or permission missing | Check the member’s effective alpha grant and required privileges. |
+| Release available but no link | Wait a minute for the next check. Then check the client version and any display conditions. Older clients need a restart or refresh. A backend-only release has no page. |
+| Release or backend unavailable | Ask the operator to verify the approved bytes, binding and service. Restore them and reload. |
+
+A temporary error during a call leaves an already loaded page open. The host never replays a write. Verify whether the change took effect before starting another request. To recover from faulty native code, add `?openwork-ui=native` to the Web URL or before the Desktop URL hash.
+
+## Install from a customer-controlled location
+
+Store the release file on your own infrastructure. The operator CLI can review a local source directory in a checkout, a local release file or directory containing `release.json`, a public HTTPS file, or a Git file pinned to a 40-character commit. The packaged CLI uses prebuilt releases. For example, replace the placeholders below and choose one source.
+
+```sh
+source_url='https://releases.example.org/team-home/1.0.0/release.json'
+# Or use git+https://github.com/OWNER/REPOSITORY.git#COMMIT:path/to/release.json
+node "$cli" extensions review "$source_url" --out "$out/candidate.json"
+```
+
+Review and install the saved file with its digest. Git resolution uses GitHub raw files or a GitLab-compatible `/-/raw/` endpoint. The CLI checks resolved public addresses, pins the connection, uses HTTPS and sends no OpenWork credentials. It rejects redirects, embedded credentials, query strings and compressed responses. For private hosts, use your usual authenticated checkout or download, then review a local file.
+
+Den stores the approved content in the organization's database. Startup never executes a source URL. A source outage blocks new downloads only. An unavailable file-backed service prevents a mixed release from activating. An [outbound computer service](/extensions/computer-services) can be offline without preventing the extension from loading; its control calls fail closed.
+
+## Connect an independently hosted backend
+
+Choose an [outbound computer service](/extensions/computer-services) for a workspace-scoped control backend that polls Den over HTTPS. It uses a dedicated host token and an approved release instead of a file-backed Den binding. The rest of this section covers file-backed providers.
+
+The [Daily brief example](https://github.com/different-ai/openwork/tree/dev/examples/modules/installed) pairs a React page with a read-only service. Select **Daily brief** to see the signed-in member's example assignments.
+
+![Daily brief in a Web session showing three sample assignments and Back to chat](/images/extensions/daily-brief.png)
+
+The source directory contains the following files.
+
+| File | Purpose |
+| --- | --- |
+| `openwork.json` | Version, optional client entry, requested resource permissions and required Den permissions. |
+| `backend.json` | Operator binding name and a public [portable descriptor](https://github.com/different-ai/openwork/blob/dev/packages/module-host/backend/CONTRACT.md). |
+| `client.tsx` | An ordinary React page and sidebar link. |
+| `service.mjs` | An example HTTP service deployed separately by the operator. |
+
+Generate editor types into a new file when you change the descriptor. The example already includes these declarations.
+
+```sh
+node "$cli" extensions client ./examples/modules/installed --out "$out/backend.d.ts"
+node "$cli" extensions build ./examples/modules/installed --out "$out/brief.json" --json
+```
+
+In a client, call an approved function by name. React components can use `user.can(readBrief)` in a conditional sidebar contribution. The broker independently checks permission on every call.
+
+```tsx
+import { readBrief } from "openwork:backend"
+
+export async function assignments(signal: AbortSignal) {
+  const brief = await readBrief({}, { signal })
+  return brief.assignments
+}
+```
+
+### Configure Den
+
+On each API replica, set `DEN_EXTENSION_BINDINGS_FILE` to an absolute path to an operator-only JSON file. Mount it read-only and keep it out of the extension project. Ask the operator to configure this binding on a managed installation. Use the **backend descriptor digest** from the build output in the file.
+
+```json
+[
+  {
+    "organizationId": "REPLACE_WITH_ORGANIZATION_ID",
+    "extensionId": "daily-brief",
+    "binding": "briefs",
+    "origin": "https://briefs.example.org",
+    "token": "REPLACE_WITH_SERVICE_CREDENTIAL",
+    "descriptorDigest": "REPLACE_WITH_BACKEND_DESCRIPTOR_DIGEST",
+    "functions": ["readBrief"],
+    "reads": ["readBrief"],
+    "permissions": ["storage.read"],
+    "requiredPermissions": []
+  }
+]
+```
+
+The operator selects an exact HTTPS origin, with no path or redirects. For development on the same host, literal loopback HTTP is supported. The browser receives the public descriptor. Only Den uses the credential. Keep a separate credential per trust boundary.
+
+- `functions` selects the exports members can call. An empty `requiredPermissions` list allows every enabled member. Any Den permission the operator requires must also appear in the release.
+- `permissions` must match the union of the descriptor's resource permissions. The remote service implements those resources and must enforce the verified organization, member, installation and record scope. The descriptor alone cannot provide storage, inference, limits or isolation.
+- Certify only side-effect-free operations as `reads`. Other calls reserve a request ID before dispatch. If a call times out after dispatch, reconcile its outcome at the service before deciding whether to start another request. Retrying the same ID cannot repeat an uncertain change. Withdrawal and reinstallation preserve reservations.
+
+Den checks `GET /v1/describe` at installation, when it serves a mixed release and before dispatch. On `POST /v1/invoke`, the service must verify its bearer credential, request and actor. Den correlates the request ID, validates the input and output and rechecks access before returning data. See the [local service walkthrough](https://github.com/different-ai/openwork/blob/dev/examples/modules/installed/README.md).
+
+For a backend-only installation, omit `client`. Authorized members can discover actions at `GET /v1/org/extensions` and call `POST /v1/org/extensions/{id}/{revision}/{digest}/call` with `action`, `input` and `request`. Use the signed-in member session and the `x-openwork-org-id` header. Installation never grants chat access automatically. The connected preview's tool grants are separate.
+
+## Upgrade or withdraw
+
+Before approving a change, keep the previous release file and run an impact check against the organization where it is installed.
+
+```sh
+node "$cli" extensions review "$out/candidate.json"
+node "$cli" extensions impact "$out/candidate.json" --org "$org"
+node "$cli" extensions audience team-home --org "$org"
+```
+
+The report names both versions and digests, the retained audience, added and removed capabilities, and the previous and proposed backend binding. A binding name and descriptor digest identify the intended contract. Installation checks the operator's actual configuration. To see individual assignments use the audience command.
+
+The impact check sends the extension ID, digests, revisions and declared field formats to Den. It does not send client code or request record contents. A stale revision or audience calls for a new comparison. Review the same artifact again if the assignments or data change before you approve it.
+
+The counts cover all stored workspaces for that extension in this organization. Current guest links end when the release digest changes. Expired links and links ended by a previous change appear separately while their records are retained. A current link still requires a verified recipient and eligible sponsor.
+
+### Check saved records
+
+Add optional `workspaceFormats` to `openwork.json` alongside `workspace.read`. For example, a notebook could use this declaration.
+
+```json
+{
+  "workspaceFormats": [
+    {
+      "collection": "notes",
+      "fields": [
+        { "name": "text", "types": ["string"], "nonBlank": true },
+        { "name": "category", "types": ["string", "null"], "optional": true }
+      ]
+    }
+  ]
+}
+```
+
+Each collection supports up to 24 field checks. A required field must exist. Allowed types are `string`, `number`, `boolean` and `null`. Extra fields are allowed. Collections without a declaration are unchecked. Keep these declarations in step with your reader and test it against old records. The comparison runs no extension code and changes no data. It cannot prove that every reader will render every compatible record. App versions from before `workspaceFormats` cannot open a release that has it, so ask members to update OpenWork first.
+
+### Recover a release
+
+If an update fails, check the installed digest. To restore code after a successful update, review the previous artifact, check its impact against the current data, and install it with its digest. Reinstalling leaves intervening writes in place. It cannot revive guest invitations ended by a revision change. Review and issue fresh invitations for guests who still need access.
+
+Change the version, build a new release, inspect it and approve its new release digest. Repeat `extensions install` without audience flags to retain the existing assignments. Reinstalling the identical digest leaves the revision unchanged. A disabled flag, missing permissions, an invalid digest or a failed service check leaves the native UI available.
+
+Open clients check for changes about every ten seconds and update in place. The new version is downloaded, verified and started while the current one stays on screen, then replaces it in one step. The rest of the app, including other extensions and unsent messages, is not reloaded.
+
+| When an update arrives | What the member sees |
+| --- | --- |
+| The extension is idle | The new version replaces the old one. |
+| Its page is open | A notice on the page with an **Update** button. Leaving the page also applies the update. |
+| It is recording, holding background work or waiting for a call | The update waits until that ends. |
+| The new version cannot start | The earlier version stays, with a notice. Publish a corrected version to replace it. |
+| Access is withdrawn | The extension is removed at the next check, even while its page is open. |
+| Den cannot be reached | Pages stay on screen. Calls stop once access can no longer be confirmed and resume when it is. |
+
+Den accepts calls only from the installed version. A page still showing the earlier version cannot save after you publish, so release breaking changes when few people are working. State inside a page does not carry over to the new version. [Save it or clean up](/extensions/ui#clean-up-when-a-version-is-replaced) in the extension.
+
+The CLI reads the release and audience revisions together before each upgrade or rollback. If another administrator changes either one before the update is saved, Den rejects the update. Run `extensions install` again with `--dry-run` and review the latest audience before retrying. For a direct API update, pass the installation’s `revision` and `audienceRevision` from `GET /v1/org/extensions/source` as `expectedRevision` and `expectedAudienceRevision`. Omit `expectedAudienceRevision` on first install and removal.
+
+<Accordion title="What should a member see after access is withdrawn?">
+  The extension link disappears from the sidebar. Members can still start a chat and use native controls.
+
+  ![The native Web session without the Daily brief link after the feature is disabled](/images/extensions/native-session.png)
+</Accordion>
+
+To roll back, reinstall a previously reviewed file with its digest and matching operator configuration. This keeps the current audience and issues a fresh revision when the digest changes. To withdraw, check the current installation first.
+
+```sh
+node "$cli" extensions list --org "$org"
+node "$cli" extensions remove team-home --org "$org" --approve "$approved"
+```
+
+Removal requires the currently installed digest. If the installation changed, review the current release again. Den stores up to 32 active installations per organization. This alpha excludes marketplace distribution and managed provisioning of extension workers.
+
+## Use an existing workspace from a provider
+
+A function on a [Node provider](/extensions/live-services) can work as the signed-in person. The client passes `workspaceId` (a UUID string in the function's input schema). The operator adds `workspaces` to that extension's server binding. Pin the **release** digest here, not the descriptor digest. Keep the normal descriptor check too.
+
+```json
+{
+  "workspaces": [{
+    "name": "addNote",
+    "digest": "REPLACE_WITH_RELEASE_SHA256",
+    "collection": "notes",
+    "actions": ["create"],
+    "write": true
+  }]
+}
+```
+
+Declare `workspace.read` and, for create or update, `workspace.write` in the client manifest. A workspace function must be private to its installation, not an agent tool or a published function. Do not list writers in `reads`.
+
+```ts
+import { workspace } from "@openwork/module-host/server"
+
+// Inside createProvider's functions map; context.workspace works too.
+async function addNote({ workspaceId, text }: { workspaceId: string; text: string }) {
+  const room = workspace.open(workspaceId)
+  return room.collection("notes").create({ text })
+}
+```
+
+Den checks every listed action before dispatch and again before accepting the result. `room.can(["data", "notes"], "create")` reports the approved collection scope. Leave `write` false (the default) to verify access without authorizing a write. Only `read` sends visible top-level records to the provider. Add it for `list()` or `update(row, data)`. Choose a provider trusted to receive that data. There is no access to other collections, sharing controls, nested records, or the person's login token.
+
+One create or update can be staged per call. Its returned ID is not a receipt: wait for the client RPC to succeed. A changed snapshot, stale revision or revoked access can reject the write. On an uncertain result inspect the workspace before trying again. A provider cannot retain the binding for later jobs. Long-running clients need fresh calls to check access; this is not a subscription or a background credential.

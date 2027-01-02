@@ -1,3 +1,4 @@
+import type { PersistentModel } from "@openwork/types/den/remote-sessions";
 import type { AgentForm } from "@openwork/types/agent-form";
 import type {
   Message,
@@ -109,6 +110,7 @@ export type ComposerPart =
   | { type: "computer"; target: "cloud" | "desktop" }
   | { type: "session"; workspaceId: string; sessionId: string; title: string }
   | { type: "personal-agent"; agentId: string; name: string }
+  | { type: "extension-item"; extensionId: string; workspaceId: string; name: string }
   | { type: "paste"; id: string; label: string; text: string; lines: number };
 
 export type ComposerAttachment = {
@@ -119,6 +121,7 @@ export type ComposerAttachment = {
   kind: "image" | "file";
   file: File;
   previewUrl?: string;
+  path?: string;
 };
 
 export type SlashCommandOption = {
@@ -128,7 +131,10 @@ export type SlashCommandOption = {
   source?: "command" | "mcp" | "skill";
 };
 
+export type PersistentTurn = ModelRef & PersistentModel & { current(): boolean };
+
 export type ComposerDraft = {
+  persistent?: PersistentTurn;
   messageId?: string;
   mode: PromptMode;
   parts: ComposerPart[];
@@ -136,6 +142,8 @@ export type ComposerDraft = {
   text: string;
   resolvedText?: string;
   command?: { name: string; arguments: string } | undefined;
+  cloudCommand?: "init" | "review";
+  unknownCommand?: { name: string; suggestion?: string } | undefined;
   revertMessageId?: string | undefined;
 };
 
@@ -173,6 +181,7 @@ export type OnboardingStep = "welcome" | "local" | "server" | "connecting";
 
 export const SETTINGS_TAB_VALUES = [
   "general",
+  "project",
   "ai",
   "ollama",
   "preferences",
@@ -416,6 +425,8 @@ export type ModelBehaviorOption = {
 export type GatewayModelAuthorization = { cloudProviderId: string; credentialSetId: string };
 
 export type ModelOption = {
+  persistent?: PersistentModel;
+  behaviors?: PersistentModel[];
   providerID: string;
   modelID: string;
   title: string;
@@ -433,6 +444,12 @@ export type ModelOption = {
   source?: "cloud" | "gateway" | "local";
   organizationPinOrder?: number;
   gatewayAuthorization?: GatewayModelAuthorization;
+  providerInstanceId?: string;
+  providerType?: string;
+  startsNewChats?: boolean;
+  start?: import("@openwork/types/den/remote-sessions").ChatModelStart;
+  problem?: string;
+  credentialOwner?: "org" | "member";
 };
 
 export type SelectedSessionSnapshot = {

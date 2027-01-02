@@ -1,11 +1,12 @@
 import { sql } from "@openwork-ee/den-db/drizzle"
-import { verifyEmailTransport } from "@openwork/email"
+import { verifyEmailTransport } from "@openwork/email/transport"
 import type { DeploymentServiceReadiness, OrganizationServiceReadiness } from "@openwork/types/den/service-readiness"
 import { Agent, fetch as undiciFetch } from "undici"
 import { db } from "./db.js"
 import { cache } from "./cache.js"
 import { env } from "./env.js"
 import { denServerFacts } from "./server-start.js"
+import { emailConfig } from "./utils/email/send-email.js"
 import { checkRateLimit } from "./utils/rate-limit.js"
 import { createReadinessController, EMAIL_READINESS_TIMEOUT_MS, initialReadiness, organizationReadiness, probeDeploymentServices, readinessConfigurationFingerprint, readinessLookup, readinessServiceHosts, SERVICE_READINESS_RATE_KEY, SERVICE_READINESS_RATE_WINDOW_MS, SERVICE_READINESS_TIMEOUT_MS, type ReadinessFetch } from "./service-readiness.js"
 
@@ -65,12 +66,7 @@ function database() {
 }
 
 function verifyEmail(signal: AbortSignal) {
-  return verifyEmailTransport({
-    devMode: env.devMode,
-    from: env.email.from,
-    resendApiKey: env.resend.apiKey,
-    smtp: env.smtp,
-  }, { timeoutMs: EMAIL_READINESS_TIMEOUT_MS - 250, signal, fetch: emailFetch })
+  return verifyEmailTransport(emailConfig(), { timeoutMs: EMAIL_READINESS_TIMEOUT_MS - 250, signal, fetch: emailFetch })
 }
 
 export const serviceReadiness = createReadinessController({

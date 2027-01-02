@@ -6,7 +6,8 @@ function validRect(rect: DOMRect) {
 }
 
 export function computeBrowserBounds(el: HTMLElement): BrowserBounds | null {
-  const win = el.ownerDocument.defaultView;
+  const { defaultView: win, fullscreenElement } = el.ownerDocument;
+  if (fullscreenElement && !fullscreenElement.contains(el)) return null;
   if (!el.isConnected || !win || ![win.innerWidth, win.innerHeight].every(Number.isFinite)
     || win.innerWidth <= 0 || win.innerHeight <= 0) return null;
   const rect = el.getBoundingClientRect();
@@ -154,7 +155,7 @@ export function createBrowserBoundsSync(
   };
 }
 
-const SIDE_OCCLUDER_SELECTOR = '[role="dialog"], [role="alertdialog"]';
+const SIDE_OCCLUDER_SELECTOR = '[role="dialog"], [role="alertdialog"], [role="menu"]';
 const EXTENDED_OCCLUDER_SELECTOR = '[role="dialog"], [role="alertdialog"], dialog, [role="menu"], [role="listbox"], [role="tooltip"]';
 const OCCLUDER_ATTRIBUTE_FILTER = ["role", "open", "hidden", "aria-hidden", "style", "class", "data-state", "data-open", "data-closed", "inert"];
 const LAYOUT_TRANSITION_PROPERTIES = new Set([
@@ -257,6 +258,10 @@ export function observeBrowserBounds({
 
   const handleResize = () => {
     if (disposed) return;
+    if (frame !== null && activeMotionCount === 0) {
+      view.cancelAnimationFrame(frame);
+      frame = null;
+    }
     onSync();
   };
 
@@ -344,10 +349,11 @@ export function observeBrowserBounds({
   };
   bindDprQuery();
 
-  view.addEventListener("resize", handleInvalidate);
-  view.visualViewport?.addEventListener("resize", handleInvalidate);
+  view.addEventListener("resize", schedule);
+  view.visualViewport?.addEventListener("resize", schedule);
   view.visualViewport?.addEventListener("scroll", schedule);
   hostWindow.addEventListener("openwork:browser:bounds-invalidated", handleInvalidate);
+  doc.addEventListener("fullscreenchange", schedule);
   doc.addEventListener("scroll", handleScroll, { capture: true, passive: true });
   doc.addEventListener("transitionrun", handleTransitionRun, true);
   doc.addEventListener("transitionend", handleTransitionEnd, true);
@@ -367,10 +373,11 @@ export function observeBrowserBounds({
       mutationObserver.disconnect();
       dprQuery?.removeEventListener?.("change", handleDprChange);
       dprQuery = null;
-      view.removeEventListener("resize", handleInvalidate);
-      view.visualViewport?.removeEventListener("resize", handleInvalidate);
+      view.removeEventListener("resize", schedule);
+      view.visualViewport?.removeEventListener("resize", schedule);
       view.visualViewport?.removeEventListener("scroll", schedule);
       hostWindow.removeEventListener("openwork:browser:bounds-invalidated", handleInvalidate);
+      doc.removeEventListener("fullscreenchange", schedule);
       doc.removeEventListener("scroll", handleScroll, true);
       doc.removeEventListener("transitionrun", handleTransitionRun, true);
       doc.removeEventListener("transitionend", handleTransitionEnd, true);

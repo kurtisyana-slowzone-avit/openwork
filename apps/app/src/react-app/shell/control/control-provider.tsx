@@ -1,4 +1,5 @@
 /** @jsxImportSource react */
+import { organizationPath, organizationRoot } from "@/react-app/infra/organization-navigation";
 import {
   createContext,
   useCallback,
@@ -34,6 +35,8 @@ export type OpenworkControlActionArg = {
 
 export type OpenworkControlActionMetadata = {
   id: string;
+  provider?: OpenworkAffordanceDescriptor["provider"];
+  confirmsInApp?: boolean;
   label: string;
   description?: string;
   kind: "query" | "command";
@@ -74,6 +77,8 @@ export type OpenworkControlTargetRef = {
 
 export type OpenworkControlAction = {
   id: string;
+  provider?: OpenworkAffordanceDescriptor["provider"];
+  confirmsInApp?: boolean;
   label: string;
   description?: string;
   kind?: "query" | "command";
@@ -189,6 +194,8 @@ function metadataForAction(registered: RegisteredAction, busyActionId: string | 
   const sideEffect = action?.sideEffect ?? "none";
   return {
     id: registered.id,
+    ...(action?.provider ? { provider: action.provider } : {}),
+    ...(action?.confirmsInApp ? { confirmsInApp: true } : {}),
     label: action?.label ?? registered.id,
     description: action?.description,
     kind: action?.kind ?? "command",
@@ -210,7 +217,7 @@ function affordanceForAction(action: OpenworkControlActionMetadata): OpenworkAff
     kind: action.kind,
     title: action.label,
     description: action.description ?? action.label,
-    provider: { id: "openwork-ui", kind: "builtin" },
+    provider: action.provider ?? { id: "openwork-ui", kind: "builtin" },
     arguments: (action.args ?? []).map((argument) => ({
       name: argument.name,
       type: argument.type ?? "unknown",
@@ -218,7 +225,7 @@ function affordanceForAction(action: OpenworkControlActionMetadata): OpenworkAff
       ...(argument.description ? { description: argument.description } : {}),
     })),
     effects: action.effects,
-    confirmation: action.requiresConfirmation ? "destructive" : "never",
+    confirmation: action.confirmsInApp ? "always" : action.requiresConfirmation ? "destructive" : "never",
     availability: {
       enabled: !action.disabled && !action.busy,
       ...(action.disabled ? { reason: "This action is not available in the current app state." } : {}),
@@ -263,7 +270,7 @@ export function OpenworkControlProvider({ children }: { children: ReactNode }) {
   const spotlightRunRef = useRef(0);
   const apiRef = useRef<OpenworkControlAPI | null>(null);
 
-  const route = `${location.pathname}${location.search}${location.hash}`;
+  const route = organizationPath(location.pathname) ? organizationRoot : `${location.pathname}${location.search}${location.hash}`;
   const enabled = enabledState;
   const status: OpenworkControlSnapshot["status"] = !enabled ? "off" : busyActionId ? "acting" : "ready";
 
@@ -723,12 +730,14 @@ export function useControlActions(actions: readonly OpenworkControlAction[]) {
 
 import { SETTINGS_TAB_VALUES } from "../../../app/types";
 import { settingsNavigationFromPathname } from "../workspace-routes";
+import { useViewHistory } from "../view-history";
 
 const SETTINGS_TABS: ReadonlySet<string> = new Set<string>(
   SETTINGS_TAB_VALUES.filter((tab) => tab !== "extensions"),
 );
 
 export function OpenworkRouteControlActions() {
+  const history = useViewHistory();
   const navigate = useNavigate();
   const location = useLocation();
   const pathnameRef = useRef(location.pathname);
@@ -815,14 +824,14 @@ export function OpenworkRouteControlActions() {
       label: "Go back",
       description: "Navigate back one entry in history.",
       sideEffect: "navigation",
-      execute: () => navigate(-1),
+      execute: () => history ? history.onNavigate("back") : navigate(-1),
     },
     {
       id: "route.forward",
       label: "Go forward",
       description: "Navigate forward one entry in history.",
       sideEffect: "navigation",
-      execute: () => navigate(1),
+      execute: () => history ? history.onNavigate("forward") : navigate(1),
     },
     {
       id: "help.capabilities",
@@ -845,7 +854,7 @@ export function OpenworkRouteControlActions() {
         hint: "Use settings.panel.open for settings such as AI providers, and route.extensions.skills to browse Library.",
       }),
     },
-  ], [navigate, openSettingsTab]);
+  ], [history, navigate, openSettingsTab]);
 
   useControlActions(actions);
   return null;

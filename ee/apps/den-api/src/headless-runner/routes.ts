@@ -3,13 +3,18 @@ import type { Context, Env, Hono } from "hono"
 import { describeRoute, type DescribeRouteOptions } from "hono-openapi"
 import { z } from "zod"
 import { headlessModelAccessSchema } from "@openwork-ee/headless-protocol"
+import { isDenTypeId } from "@openwork-ee/utils/typeid"
+import { sandboxRunnerDecisionSchema, sandboxRunnerUseSchema, type SandboxRunnerDecision } from "@openwork/types/den/sandbox-link"
 import { attributeAuditRequest, auditServiceAttribution } from "../audit/request-capture.js"
+import { runnerFile, runnerFolder } from "../drives/runner.js"
+import { serveDrive } from "../routes/org/drive.js"
 import { db } from "../db.js"
 import { env } from "../env.js"
 import { getOrganizationFeatures } from "../features.js"
 import { tokenRoute } from "../middleware/index.js"
 import { appLogger } from "../observability/logger.js"
 import { jsonResponse } from "../openapi.js"
+import { resolveSandboxLink } from "../sandbox-link/resolver.js"
 import { authenticateSiteLoginCaller, listSiteLogins, parseSiteLoginOrigin, prepareSiteLoginSeal, releaseSiteLogins } from "../secrets/site-logins.js"
 import { activeHeadlessResumeGrantMember, exchangeHeadlessResumeGrant, findHeadlessResumeGrant } from "./resume-grants.js"
 import { HEADLESS_INDEX_MAX_UPDATES, HEADLESS_INDEX_ROUTE, headlessIndexRequestSchema, ingestHeadlessIndexUpdates } from "./session-index.js"
@@ -110,6 +115,37 @@ function callbackRefusal(header: string | undefined): { error: "not_found"; stat
 }
 
 export function registerHeadlessRunnerRoutes<T extends Env>(app: Hono<T>) {
+  app.post("/v1/headless/drive/:id", describeHeadlessRoute({
+    tags: ["Internal"], "x-mcp": false, operationId: "transferHeadlessDriveFile",
+    security: [{ headlessRunnerCallbackToken: [] }],
+    summary: "Transfer a saved file in a runner's managed folder",
+    description: "Trusted runner only. Reads, saves or removes a session file under the assigned Workbot or agent package. Credentials never leave Den.",
+    parameters: [
+      { in: "path", name: "id", required: true, schema: { type: "string", format: "uuid" } },
+      { in: "query", name: "operation", required: true, schema: { type: "string", enum: ["read", "write", "delete"] } },
+      { in: "query", name: "key", required: true, schema: { type: "string" } },
+    ],
+    requestBody: { content: { "application/octet-stream": { schema: { type: "string", format: "binary" } } } },
+    responses: {
+      200: { description: "File contents.", content: { "application/octet-stream": { schema: { type: "string", format: "binary" } } } },
+      204: { description: "Saved, removed or absent." },
+      401: jsonResponse("Missing or wrong callback token.", indexErrorSchema),
+      404: jsonResponse("Drive unavailable.", indexErrorSchema),
+    },
+  }), tokenRoute, async c => {
+    const refused = callbackRefusal(c.req.header("authorization"))
+    if (refused) return c.json({ error: refused.error }, refused.status)
+    const id = z.uuid().safeParse(c.req.param("id"))
+    const folder = id.success && await runnerFolder(id.data)
+    if (!folder) return c.json({ error: "not_found" }, 404)
+    const audited = await attributeAuditRequest(c, {
+      organizationId: folder.organizationId,
+      ...auditServiceAttribution("headless-runner", null, { memberId: folder.memberId }),
+    })
+    if (!audited.ok) return audited.response
+    return serveDrive(c, () => runnerFile(folder, c.req.query("key") ?? "", c.req.query("operation") ?? "", c.req.raw.body, c.req.header("x-drive-name")))
+  })
+
   app.get(
     "/v1/headless/workbot-differently/:organizationId",
     describeHeadlessRoute({
@@ -139,6 +175,45 @@ export function registerHeadlessRunnerRoutes<T extends Env>(app: Hono<T>) {
       c.header("Cache-Control", "no-store")
       const features = await getOrganizationFeatures(organization.data, { database: db.$primary })
       return c.json({ enabled: features.workbotDifferently, portable: features.workbotDifferently })
+    },
+  )
+  app.get(
+    "/v1/headless/sandbox-link/:organizationId",
+    describeHeadlessRoute({
+      tags: ["Internal"],
+      "x-mcp": false,
+      operationId: "getHeadlessSandboxLink",
+      security: [{ headlessRunnerCallbackToken: [] }],
+      summary: "Get the sandbox backend for an organization and runner use",
+      responses: {
+        200: jsonResponse("The backend decision and its link, when configured.", sandboxRunnerDecisionSchema),
+        400: jsonResponse("Invalid organization or runner use.", indexErrorSchema),
+        401: jsonResponse("Missing or wrong callback token.", indexErrorSchema),
+        404: jsonResponse("Runner callbacks are not configured.", indexErrorSchema),
+      },
+    }),
+    tokenRoute,
+    async (c) => {
+      c.header("Cache-Control", "no-store")
+      const refused = callbackRefusal(c.req.header("authorization"))
+      if (refused) return c.json({ error: refused.error }, refused.status)
+      const organizationId = c.req.param("organizationId")
+      const use = sandboxRunnerUseSchema.safeParse(c.req.query("use"))
+      if (!isDenTypeId("organization", organizationId) || !use.success) return c.json({ error: "invalid_request" as const }, 400)
+      const audited = await attributeAuditRequest(c, {
+        organizationId,
+        ...auditServiceAttribution("headless-runner", null),
+      })
+      if (!audited.ok) return audited.response
+      const features = await getOrganizationFeatures(organizationId, { database: db.$primary })
+      const { backend, source, reason, link } = await resolveSandboxLink(organizationId, use.data, { includeSecret: true, features })
+      const workbot = use.data === "workbot_computer"
+      const enabled = workbot ? features.workbotDifferently : features.sandboxLink
+      const portable = workbot && features.workbotDifferently
+      const decision: SandboxRunnerDecision = {
+        use: use.data, backend, enabled, portable, source, reason, ...(link ? { link } : {}),
+      }
+      return c.json(decision)
     },
   )
   app.post(

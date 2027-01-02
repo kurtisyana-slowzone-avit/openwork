@@ -10,6 +10,9 @@ export type ConfigExclusionReason =
 export type ConfigExclusion = { reason: ConfigExclusionReason; note?: string }
 
 export const CONFIG_BLOB_EXCLUDED_TABLES: Record<string, ConfigExclusion> = {
+  drive_connection: { reason: "secret", note: "organization-specific S3 credentials and bucket" },
+  drive_entry: { reason: "personal", note: "private file versions and storage reservations" },
+  drive_approval: { reason: "personal", note: "single-use file requests" },
   config_change_request: { reason: "config_blobs_internal" },
   config_apply_run: { reason: "config_blobs_internal" },
   config_blob_alias: { reason: "config_blobs_internal" },
@@ -53,6 +56,7 @@ export const CONFIG_BLOB_EXCLUDED_TABLES: Record<string, ConfigExclusion> = {
   inference_usage_ledger_entries: { reason: "runtime" },
   inference_usage_ledger_bucket_charges: { reason: "runtime" },
   llm_provider_member_credential: { reason: "personal", note: "per-member BYOK credentials" },
+  member_chat_model: { reason: "personal", note: "the member's starting model for new chats" },
   free_auto_limit_events: { reason: "runtime" },
   free_auto_purchases: { reason: "billing" },
   models_analytics_event: { reason: "runtime" },
@@ -88,10 +92,12 @@ export const CONFIG_BLOB_EXCLUDED_TABLES: Record<string, ConfigExclusion> = {
   organization_grant: { reason: "billing", note: "platform-granted benefits" },
   feature_change: { reason: "platform", note: "flag change history; settings.features writes it through updateOrganizationFeatureOverrides" },
 
-  automation: { reason: "personal", note: "My Automations" },
+  automation_run: { reason: "runtime" },
+  automation_run_event: { reason: "runtime" },
   personal_agent: { reason: "personal", note: "a member's own agents" },
   automation_runner: { reason: "runtime" },
   automation_runner_notification: { reason: "runtime" },
+  automation_owner_calendar: { reason: "personal", note: "a member's upcoming meetings, read again on the destination" },
   artifact_view: { reason: "personal", note: "Apps; a later personal blob" },
   artifact_view_revision: { reason: "personal" },
   dashboard_app: { reason: "personal" },
@@ -131,6 +137,8 @@ export const CONFIG_BLOB_EXCLUDED_TABLES: Record<string, ConfigExclusion> = {
 export const CONFIG_BLOB_ORG_SCOPED_CHILD_TABLES: readonly string[] = [
   "organization",
   "team_member",
+  "automation_revision",
+  "automation_run_event",
   "gateway_provider_models",
   "gateway_model_groups",
   "gateway_model_group_models",

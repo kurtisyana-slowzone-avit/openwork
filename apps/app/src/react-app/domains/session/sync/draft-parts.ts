@@ -8,7 +8,9 @@ import type { ComposerDraft, ComposerPart } from "@/app/types";
 import {
   composerAttachmentsToWorkspaceFileParts,
   type ChatAttachmentWorkspaceEndpoint,
+  type InlineAttachmentParts,
 } from "./attachment-file-part";
+import type { MediaAnalysisModel } from "./media-understanding";
 import {
   firstLineLocalFileParts,
   isReadInlineablePath,
@@ -20,18 +22,28 @@ import {
   composerPillFromPart,
   composerPillPromptParts,
   parseComposerPillToken,
+  type ComposerPill,
 } from "../surface/composer/composer-pills";
+import { readExtensionItem } from "@/react-app/kernel/modules/extension-items";
+import { commandNoteParts } from "./unknown-command";
 import { decodeComposerMentionValue } from "../surface/composer/mention-encoding";
 
 function pastedTextPart(text: string): TextPartInput {
   return { type: "text", text, metadata: { openworkPastedText: true } };
 }
 
+async function pillParts(pill: ComposerPill) {
+  const [visible, instruction] = composerPillPromptParts(pill);
+  if (pill.kind !== "extension-item") return [visible, instruction];
+  return [visible, { ...instruction, text: `${instruction.text}\n${await readExtensionItem(pill)}` }];
+}
+
 export async function draftToParts(
   draft: ComposerDraft,
   workspaceRoot: string,
   sessionId: string,
-  endpoint: ChatAttachmentWorkspaceEndpoint | null,
+  endpoint: ChatAttachmentWorkspaceEndpoint | InlineAttachmentParts | null,
+  mediaAnalysis?: { model: MediaAnalysisModel; assertCurrent?: () => void },
 ) {
   const parts: Array<TextPartInput | FilePartInput | AgentPartInput> = [];
   const root = workspaceRoot.trim();
@@ -71,18 +83,51 @@ export async function draftToParts(
   };
 
   const attachmentFileById = new Map<string, FilePartInput>();
-  if (draft.attachments.length > 0) {
-    if (!endpoint) {
+  const inline = endpoint && "inline" in endpoint ? endpoint : null;
+  const mentionFile = (path: string) => {
+    if (inline) {
+      parts.push({ type: "text", text: `@${path}` });
+      if (path.startsWith("/shared/")) {
+        parts.push({ type: "text", synthetic: true,
+          text: `The user refers to ${JSON.stringify(path)} on the selected computer. Use this exact path in its shared folder.` });
+        return;
+      }
+      parts.push({
+        type: "text", synthetic: true,
+        text: `The user refers to an earlier attachment named ${JSON.stringify(path)} in this chat. Use the chat copy. If it is unavailable or ambiguous, ask them to attach it again. Do not open a same-named file on the computer.`,
+      });
+      return;
+    }
+    const absolute = toAbsolutePath(path);
+    if (!absolute) return;
+    if (!isReadInlineablePath(absolute)) parts.push({ type: "text", text: absolute });
+    else parts.push(fileMentionPart(absolute, path));
+  };
+  const workspace = endpoint && !("inline" in endpoint) ? endpoint : null;
+  if (draft.attachments.length > 0 && inline) {
+    const files = await inline.inline(draft.attachments);
+    for (const [index, attachment] of draft.attachments.entries()) {
+      const filePart = files[index];
+      if (filePart) attachmentFileById.set(attachment.id, filePart);
+    }
+  } else if (draft.attachments.length > 0) {
+    if (!workspace) {
       throw new Error("Workspace endpoint is unavailable; attachments could not be copied for tool access.");
     }
     const uploaded = await composerAttachmentsToWorkspaceFileParts({
       attachments: draft.attachments,
-      endpoint,
+      endpoint: workspace,
       sessionId,
       workspaceRoot: root,
+      ...(mediaAnalysis ? { mediaAnalysis: {
+        ...mediaAnalysis,
+        question: (draft.resolvedText || draft.text).replace(/\[attachment [^\]]+\]/g, "").trim()
+          || "Summarize the recording and note the times of important events.",
+      } } : {}),
     });
     if (uploaded) {
       parts.push(uploaded.note);
+      if (uploaded.mediaContext) parts.push(uploaded.mediaContext);
       for (const [index, attachment] of draft.attachments.entries()) {
         const filePart = uploaded.files[index];
         if (filePart) attachmentFileById.set(attachment.id, filePart);
@@ -102,7 +147,7 @@ export async function draftToParts(
       if (!segment) continue;
       const pill = parseComposerPillToken(segment);
       if (pill) {
-        parts.push(...composerPillPromptParts(pill));
+        parts.push(...await pillParts(pill));
         continue;
       }
       const attachmentMatch = segment.match(/^\[attachment (.+)\]$/);
@@ -137,13 +182,7 @@ export async function draftToParts(
           continue;
         }
         if (mentionPart?.type === "file") {
-          const absolute = toAbsolutePath(mentionPart.path);
-          if (!absolute) continue;
-          if (!isReadInlineablePath(absolute)) {
-            parts.push({ type: "text", text: absolute });
-            continue;
-          }
-          parts.push(fileMentionPart(absolute, mentionPart.path));
+          mentionFile(mentionPart.path);
           continue;
         }
       }
@@ -166,23 +205,18 @@ export async function draftToParts(
         parts.push({ type: "agent", name: part.name });
         continue;
       }
-      if (part.type === "skill" || part.type === "connect-skill" || part.type === "connector" || part.type === "computer" || part.type === "session" || part.type === "personal-agent") {
-        parts.push(...composerPillPromptParts(composerPillFromPart(part)));
+      if (part.type === "skill" || part.type === "connect-skill" || part.type === "connector" || part.type === "computer" || part.type === "session" || part.type === "personal-agent" || part.type === "extension-item") {
+        parts.push(...await pillParts(composerPillFromPart(part)));
         continue;
       }
       if (part.type === "file") {
-        const absolute = toAbsolutePath(part.path);
-        if (!absolute) continue;
-        if (!isReadInlineablePath(absolute)) {
-          parts.push({ type: "text", text: absolute });
-          continue;
-        }
-        parts.push(fileMentionPart(absolute, part.path));
+        mentionFile(part.path);
       }
     }
   }
 
   parts.push(...firstLineLocalFileParts(draft.resolvedText ?? draft.text, root));
+  parts.push(...commandNoteParts(draft));
 
   return parts;
 }

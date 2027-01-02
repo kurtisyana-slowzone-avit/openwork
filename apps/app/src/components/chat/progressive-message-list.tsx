@@ -31,6 +31,9 @@ interface ProgressiveMessageListProps<T> {
 
 const GROUP_GAP = 8
 const ESTIMATED_HEIGHT = 240
+const MAX_BUFFER_GROUPS = 8
+const RESIZE_SETTLE_MS = 100
+const MIN_TRAILING_HEIGHT = 240
 const MAX_CACHED_VIEWPORTS = 12
 const MAX_CACHED_GROUPS = 2048
 const heightCache = new Map<string, Map<string, number>>()
@@ -64,7 +67,27 @@ function VirtualGroups<T>(props: ProgressiveMessageListProps<T>) {
   for (const [key, previous] of props.groupKeyReplacements ?? []) {
     if (!identities.current.has(key)) identities.current.set(key, identities.current.get(previous) ?? previous)
   }
-  const identityKeys = React.useMemo(() => currentKeys.map((key) => identities.current.get(key) ?? key), [currentKeys])
+  const members = React.useRef(new Map<string, string>())
+  const stableIdentities = React.useRef<string[]>([])
+  const identityKeys = React.useMemo(() => {
+    const present = new Set(currentKeys)
+    const used = new Set<string>()
+    const next = new Map<string, string>()
+    const result = groups.map((group, index) => {
+      const key = currentKeys[index]
+      const ids = getMessageIds(group)
+      const earlier = members.current.get(key) ?? ids.map((id) => members.current.get(id)).find((id) => id !== undefined && !present.has(id))
+      const preferred = identities.current.get(key) ?? earlier ?? key
+      const identity = used.has(preferred) ? key : preferred
+      used.add(identity)
+      next.set(key, identity)
+      for (const id of ids) next.set(id, identity)
+      return identity
+    })
+    members.current = next
+    if (!sameKeys(stableIdentities.current, result)) stableIdentities.current = result
+    return stableIdentities.current
+  }, [currentKeys, groups, getMessageIds])
   const getItemKey = React.useCallback((index: number) => identityKeys[index], [identityKeys])
   const anchorIndex = React.useMemo(() => viewport?.anchorMessageId
     ? groups.findIndex((group) => getMessageIds(group).includes(viewport.anchorMessageId!)) : -1,
@@ -96,15 +119,24 @@ function VirtualGroups<T>(props: ProgressiveMessageListProps<T>) {
   }, [])
   const observeViewport = React.useCallback((instance: ThreadVirtualizer, callback: (rect: Rect) => void) => {
     let previous: Rect | undefined
-    return observeElementRect(instance, (rect) => {
+    let settle: ReturnType<typeof setTimeout> | undefined
+    const disconnect = observeElementRect(instance, (rect) => {
       const width = instance.scrollElement?.clientWidth ?? rect.width
-      const changed = previous?.width !== width || previous?.height !== rect.height
-      previous = { width, height: rect.height }
       if (width <= 0 || rect.height <= 0) return
-      setWidth(width)
+      if (previous?.width !== width) {
+        clearTimeout(settle)
+        if (!previous) setWidth(width)
+        else settle = setTimeout(() => setWidth(width), RESIZE_SETTLE_MS)
+      }
+      const heightChanged = previous?.height !== rect.height
+      previous = { width, height: rect.height }
       callback(rect)
-      if (changed) refresh()
+      if (heightChanged) refresh()
     })
+    return () => {
+      clearTimeout(settle)
+      disconnect?.()
+    }
   }, [])
   const cacheKey = JSON.stringify([viewport?.sessionKey, width])
   const estimates = React.useMemo(() => {
@@ -121,21 +153,39 @@ function VirtualGroups<T>(props: ProgressiveMessageListProps<T>) {
   const estimatedTotal = React.useMemo(() => currentKeys.reduce((sum, _, index) => sum + estimateSize(index) + GROUP_GAP, 0), [currentKeys, estimateSize])
   const [measuredExtent, setMeasuredExtent] = React.useState<{ keys: readonly string[]; estimates: typeof estimates; size: number } | null>(null)
   const onChange = React.useCallback((instance: ThreadVirtualizer) => {
-    if (!viewport || viewport.historyComplete || viewport.leadingHeight !== undefined) return
+    if (!viewport || viewport.historyComplete || viewport.leadingHeight !== undefined && !viewport.trailingHeight) return
     const size = instance.getTotalSize() - instance.options.paddingStart - instance.options.paddingEnd + (currentKeys.length ? GROUP_GAP : 0)
     setMeasuredExtent((previous) => previous?.keys === currentKeys && previous.estimates === estimates && previous.size === size
       ? previous : { keys: currentKeys, estimates, size })
-  }, [currentKeys, estimates, viewport?.historyComplete, viewport?.leadingHeight, Boolean(viewport)])
+  }, [currentKeys, estimates, viewport?.historyComplete, viewport?.leadingHeight, Boolean(viewport?.trailingHeight), Boolean(viewport)])
   const contentExtent = measuredExtent?.keys === currentKeys && measuredExtent.estimates === estimates ? measuredExtent.size : estimatedTotal
-  const initialOffset = () => viewport?.scrollTop ?? (leading + currentKeys.slice(0, Math.max(0, anchorIndex >= 0 ? anchorIndex : currentKeys.length - 4))
-    .reduce((sum, _, index) => sum + estimateSize(index) + GROUP_GAP, 0))
   const leading = viewport && !viewport.historyComplete
     ? viewport.leadingHeight ?? Math.max(0, (viewport.scrollHeight ?? 0) - contentExtent) : 0
-  const trailing = viewport && !viewport.historyComplete ? viewport.trailingHeight ?? 0 : 0
+  const trailing = viewport && !viewport.historyComplete && viewport.trailingHeight
+    ? viewport.scrollHeight === undefined ? viewport.trailingHeight
+      : Math.min(viewport.trailingHeight, Math.max(MIN_TRAILING_HEIGHT, viewport.scrollHeight - leading - contentExtent)) : 0
+  const initialHeight = viewport?.scrollRef.current?.clientHeight || 600
+  const initialOffset = () => {
+    if (viewport?.scrollTop !== undefined) return viewport.scrollTop
+    if (anchorIndex >= 0) return leading + currentKeys.slice(0, anchorIndex)
+      .reduce((sum, _, index) => sum + estimateSize(index) + GROUP_GAP, 0)
+    return leading + Math.max(0, estimatedTotal - GROUP_GAP - initialHeight)
+  }
   const getScrollElement = React.useCallback(() => viewport?.scrollRef.current ?? null, [viewport?.scrollRef])
   const rangeExtractor = React.useCallback((range: Range) => {
     if (!viewport || viewport.revealAll) return Array.from({ length: range.count }, (_, index) => index)
+    const measurements = bridge.current?.props.virtualizer.measurementsCache
     const indexes = new Set(defaultRangeExtractor(range))
+    for (const direction of [-1, 1]) {
+      let index = direction < 0 ? range.startIndex : range.endIndex
+      let buffered = 0
+      for (let count = 0; count < MAX_BUFFER_GROUPS && buffered < initialHeight; count++) {
+        index += direction
+        if (index < 0 || index >= range.count) break
+        indexes.add(index)
+        buffered += (measurements?.[index]?.size ?? estimateSize(index)) + GROUP_GAP
+      }
+    }
     const retained = bridge.current && bridge.current.props.keys !== currentKeys
       ? bridge.current.mountedKeys() : bridge.current?.retainedKeys() ?? []
     for (const key of retained) {
@@ -143,10 +193,11 @@ function VirtualGroups<T>(props: ProgressiveMessageListProps<T>) {
       if (index >= 0) indexes.add(index)
     }
     if (range.count) indexes.add(range.count - 1)
+    if (range.count && bridge.current && !viewport.historyComplete) indexes.add(0)
     if (priorityIndex >= 0) indexes.add(priorityIndex)
     if (anchorIndex >= 0 && (!bridge.current || bridge.current.waitingForAnchor)) indexes.add(anchorIndex)
     return [...indexes].sort((a, b) => a - b)
-  }, [identityKeys, priorityIndex, anchorIndex, viewport?.revealAll, Boolean(viewport), revision])
+  }, [identityKeys, initialHeight, estimateSize, priorityIndex, anchorIndex, viewport?.revealAll, viewport?.historyComplete, Boolean(viewport), revision])
   const measureElement = React.useCallback((node: HTMLDivElement, entry: ResizeObserverEntry | undefined, instance: ThreadVirtualizer) => {
     const index = instance.indexFromElement(node)
     if (!viewport?.scrollRef.current?.clientHeight || !viewport.scrollRef.current.clientWidth || !node.parentElement?.getBoundingClientRect().width) {
@@ -155,7 +206,7 @@ function VirtualGroups<T>(props: ProgressiveMessageListProps<T>) {
     const height = entry?.borderBoxSize[0]?.blockSize ?? node.getBoundingClientRect().height
     const key = node.dataset.threadGroup
     const measuredWidth = viewport?.scrollRef.current?.clientWidth ?? 0
-    if (key && height > 0 && viewport && measuredWidth > 0) {
+    if (key && height > 0 && viewport && measuredWidth > 0 && measuredWidth === width) {
       const measuredCacheKey = JSON.stringify([viewport.sessionKey, measuredWidth])
       const cache = heightCache.get(measuredCacheKey) ?? new Map<string, number>()
       heightCache.delete(measuredCacheKey)
@@ -166,7 +217,7 @@ function VirtualGroups<T>(props: ProgressiveMessageListProps<T>) {
       if (heightCache.size > MAX_CACHED_VIEWPORTS) heightCache.delete(heightCache.keys().next().value!)
     }
     return height
-  }, [viewport?.sessionKey, viewport?.scrollRef, estimateSize])
+  }, [viewport?.sessionKey, viewport?.scrollRef, estimateSize, width])
   const virtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>({
     count: currentKeys.length,
     getScrollElement,
@@ -178,12 +229,12 @@ function VirtualGroups<T>(props: ProgressiveMessageListProps<T>) {
     measureElement,
     rangeExtractor,
     onChange,
-    overscan: 2,
+    overscan: 1,
     gap: GROUP_GAP,
     scrollMargin,
     paddingStart: leading > 0 ? leading + GROUP_GAP : 0,
     paddingEnd: trailing > 0 ? trailing + GROUP_GAP : 0,
-    initialRect: { width, height: viewport?.scrollRef.current?.clientHeight || 600 },
+    initialRect: { width, height: initialHeight },
     initialOffset,
     useFlushSync: false,
   })
@@ -212,7 +263,7 @@ function VirtualGroups<T>(props: ProgressiveMessageListProps<T>) {
   if (trailing > 0) segments.push({ key: "history-suffix", index: -1, height: trailing, placeholder: true })
   if (!viewport) {
     segments.length = 0
-    currentKeys.forEach((key, index) => segments.push({ key: `group:${key}`, index, height: 0, placeholder: false }))
+    currentKeys.forEach((_, index) => segments.push({ key: `group:${identityKeys[index]}`, index, height: 0, placeholder: false }))
   }
   return <MeasuredGroups ref={bridge} {...props} keys={currentKeys} segments={segments}
     virtualizer={virtualizer} refresh={refresh} anchorIndex={anchorIndex} />
@@ -305,12 +356,13 @@ class MeasuredGroups<T> extends React.Component<MeasuredGroupsProps<T>> {
 
   retainedKeys() {
     const retained: string[] = []
-    const focused = document.activeElement
-    const selection = document.getSelection()
+    const doc = this.list.current?.ownerDocument
+    const focused = doc?.activeElement
+    const selection = doc?.getSelection()
+    const bounds = this.container?.getBoundingClientRect()
     for (const [key, node] of this.nodes) {
       if (!node.hasAttribute("data-thread-group")) continue
       const rect = node.getBoundingClientRect()
-      const bounds = this.container?.getBoundingClientRect()
       let keep = this.pendingInteraction.has(node) || Boolean(focused && node.contains(focused))
         || Boolean(bounds && rect.height > 0 && rect.bottom > bounds.top && rect.top < bounds.bottom)
       const initial = this.interacted.get(node)
@@ -321,7 +373,7 @@ class MeasuredGroups<T> extends React.Component<MeasuredGroupsProps<T>> {
         }
       }
       if (focused && [...node.querySelectorAll("[aria-controls]")].some((trigger) =>
-        trigger.getAttribute("aria-controls")?.split(/\s+/).some((id) => document.getElementById(id)?.contains(focused)))) keep = true
+        trigger.getAttribute("aria-controls")?.split(/\s+/).some((id) => focused.ownerDocument.getElementById(id)?.contains(focused)))) keep = true
       if (selection && !selection.isCollapsed) {
         for (let index = 0; index < selection.rangeCount; index++) {
           if (selection.getRangeAt(index).intersectsNode(node)) keep = true
@@ -340,6 +392,36 @@ class MeasuredGroups<T> extends React.Component<MeasuredGroupsProps<T>> {
         .map((control) => [control, this.disclosureState(control)])))
     }
     this.schedule()
+  }
+
+  private selectionInList = false
+
+  private handleSelection = () => {
+    const list = this.list.current
+    if (!list) return
+    const selection = list.ownerDocument.getSelection()
+    const previous = this.selectionInList
+    this.selectionInList = false
+    if (selection && !selection.isCollapsed) {
+      for (let i = 0; i < selection.rangeCount; i++) {
+        if (selection.getRangeAt(i).intersectsNode(list)) {
+          this.selectionInList = true
+          break
+        }
+      }
+    }
+    if (previous || this.selectionInList) this.schedule()
+  }
+
+  private handleFocus = (event: FocusEvent) => {
+    const list = this.list.current
+    const target = event.target
+    if (!list || !(target instanceof Element)) return
+    if (list.contains(target)) return this.schedule()
+    for (const trigger of list.querySelectorAll("[aria-controls]")) {
+      if (trigger.getAttribute("aria-controls")?.split(/\s+/).some(id =>
+        list.ownerDocument.getElementById(id)?.contains(target))) return this.schedule()
+    }
   }
 
   private schedule = () => {
@@ -379,9 +461,9 @@ class MeasuredGroups<T> extends React.Component<MeasuredGroupsProps<T>> {
     this.active = true
     this.committed = this.props.segments
     this.connectViewport()
-    document.addEventListener("selectionchange", this.schedule)
-    document.addEventListener("focusin", this.schedule)
-    document.addEventListener("focusout", this.schedule)
+    this.list.current?.ownerDocument.addEventListener("selectionchange", this.handleSelection)
+    this.list.current?.ownerDocument.addEventListener("focusin", this.handleFocus)
+    this.list.current?.ownerDocument.addEventListener("focusout", this.handleFocus)
     this.measurable = this.isMeasurable()
     this.layoutObserver = new ResizeObserver(() => {
       if (!this.active) return
@@ -399,10 +481,15 @@ class MeasuredGroups<T> extends React.Component<MeasuredGroupsProps<T>> {
     if (!this.container) this.schedule()
   }
 
-  getSnapshotBeforeUpdate(): ReadingPosition | null {
+  getSnapshotBeforeUpdate(previous: MeasuredGroupsProps<T>): ReadingPosition | null {
     const container = this.container
-    if (!container || !this.isMeasurable() || sameStructure(this.committed, this.props.segments)) return null
+    if (!container || !this.isMeasurable()
+      || previous.keys === this.props.keys && sameStructure(this.committed, this.props.segments)) return null
     const bounds = container.getBoundingClientRect()
+    const focusedApp = container.ownerDocument.activeElement?.closest<HTMLElement>("[data-mcp-app-resource]")
+    if (focusedApp && container.contains(focusedApp)) {
+      return { element: focusedApp, top: container.scrollTop, offset: focusedApp.getBoundingClientRect().top - bounds.top, sticky: false }
+    }
     const sticky = Boolean(this.props.viewport?.stickyBottom()) && container.scrollHeight - container.scrollTop - container.clientHeight <= 1
     const reserved = [...this.nodes.values()].some((node) => {
       if (!['history-prefix', 'history-suffix'].includes(node.dataset.threadPlaceholder ?? "")) return false
@@ -435,7 +522,7 @@ class MeasuredGroups<T> extends React.Component<MeasuredGroupsProps<T>> {
         : snapshot.top
       if (Math.abs(container.scrollTop - top) > 0.5) container.scrollTop = top
     }
-    this.measureMounted()
+    if (previous.keys !== this.props.keys) this.measureMounted()
     if (changed && this.isMeasurable()) this.props.viewport?.onReady?.()
   }
 
@@ -445,9 +532,9 @@ class MeasuredGroups<T> extends React.Component<MeasuredGroupsProps<T>> {
     this.frame = null
     this.container?.removeEventListener("click", this.handleInteraction, true)
     this.container?.removeEventListener("keydown", this.handleInteraction, true)
-    document.removeEventListener("selectionchange", this.schedule)
-    document.removeEventListener("focusin", this.schedule)
-    document.removeEventListener("focusout", this.schedule)
+    this.list.current?.ownerDocument.removeEventListener("selectionchange", this.handleSelection)
+    this.list.current?.ownerDocument.removeEventListener("focusin", this.handleFocus)
+    this.list.current?.ownerDocument.removeEventListener("focusout", this.handleFocus)
     this.container = null
     this.interactions?.disconnect()
     this.layoutObserver?.disconnect()

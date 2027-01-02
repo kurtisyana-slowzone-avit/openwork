@@ -6,6 +6,7 @@ import { applyRevertCursor, dropDuplicateTurnErrors } from "../sync/transcript-r
 import { snapshotToUIMessages } from "../sync/usechat-adapter";
 import { parseConnectSkillToken } from "./composer/connect-skill-token";
 import { parsePersonalAgentToken, personalAgentMentionText } from "./composer/personal-agent-token";
+import { extensionItemText, parseExtensionItemToken } from "./composer/extension-item-token";
 import { parseSessionReferenceToken, sessionReferenceText } from "./composer/session-reference-token";
 import { parseSlashCommandInvocation } from "./composer/slash-command";
 
@@ -149,10 +150,11 @@ export function applyHistorySourceChanges(history: LatestSessionHistory, source:
   if (source === history.source) return history;
   const before = historyIndex(history.source);
   const displayed = historyIndex(history.messages);
+  const keepInsertionAnchors = source.some(({ id }) => !before.has(id) && !displayed.has(id));
   const changes = source.flatMap((message) => {
     const previous = history.source[before.get(message.id) ?? -1];
-    if (sameHistoryValue(message, previous)) return [];
     const current = history.messages[displayed.get(message.id) ?? -1];
+    if (sameHistoryValue(message, previous)) return keepInsertionAnchors && current ? [current] : [];
     return [current ? reconcileHistoryMessage(message, current, previous) : message];
   });
   if (source.length === history.source.length && source.every((message, index) => message.id === history.source[index].id)) {
@@ -186,30 +188,43 @@ export function deriveRenderedSessionMessages(input: {
   return applyRevertCursor(messages, revertMessageId);
 }
 
+const promptHistory = new WeakMap<UIMessage, string>();
+
+function historyPrompt(message: UIMessage) {
+  const cached = promptHistory.get(message);
+  if (cached !== undefined) return cached;
+  let unsafe = false;
+  const text = message.parts.flatMap((part) => {
+    if (part.type !== "text") return [];
+    const metadata = part.providerMetadata?.opencode;
+    const token = metadata && typeof metadata === "object" && "composerToken" in metadata
+      ? metadata.composerToken : undefined;
+    if (typeof token === "string") {
+      const skill = parseConnectSkillToken(token);
+      if (skill && part.text === `/${skill.slug}`) return [token];
+      const session = parseSessionReferenceToken(token);
+      if (session && part.text === sessionReferenceText(session)) return [token];
+      const personalAgent = parsePersonalAgentToken(token);
+      if (personalAgent && part.text === personalAgentMentionText(personalAgent)) return [token];
+      const extensionItem = parseExtensionItemToken(token);
+      if (extensionItem && part.text === extensionItemText(extensionItem)) return [token];
+      unsafe = true;
+    }
+    if (parseSlashCommandInvocation(part.text.replace(/\s+/g, " "))) unsafe = true;
+    return [part.text];
+  }).join("\n").trim();
+  const prompt = unsafe ? "" : text;
+  promptHistory.set(message, prompt);
+  return prompt;
+}
+
 export function deriveComposerHistory(messages: readonly UIMessage[]): string[] {
   const history: string[] = [];
-  for (const message of messages) {
+  for (let i = messages.length - 1; i >= 0 && history.length < 50; i--) {
+    const message = messages[i];
     if (message.role !== "user") continue;
-    let unsafe = false;
-    const text = message.parts.flatMap((part) => {
-      if (part.type !== "text") return [];
-      const metadata = part.providerMetadata?.opencode;
-      const token = metadata && typeof metadata === "object" && "composerToken" in metadata
-        ? metadata.composerToken : undefined;
-      if (typeof token === "string") {
-        const skill = parseConnectSkillToken(token);
-        if (skill && part.text === `/${skill.slug}`) return [token];
-        const session = parseSessionReferenceToken(token);
-        if (session && part.text === sessionReferenceText(session)) return [token];
-        const personalAgent = parsePersonalAgentToken(token);
-        if (personalAgent && part.text === personalAgentMentionText(personalAgent)) return [token];
-        unsafe = true;
-      }
-      if (parseSlashCommandInvocation(part.text.replace(/\s+/g, " "))) unsafe = true;
-      return [part.text];
-    }).join("\n").trim();
-    if (unsafe) continue;
+    const text = historyPrompt(message);
     if (text && history.at(-1) !== text) history.push(text);
   }
-  return history.slice(-50);
+  return history.reverse();
 }

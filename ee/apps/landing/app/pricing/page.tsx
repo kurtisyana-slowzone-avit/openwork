@@ -1,3 +1,5 @@
+import { headers } from "next/headers";
+import { phoneOnboarding, supportsPhoneOnboarding } from "../../lib/phone-onboarding";
 import { PricingGrid } from "../../components/pricing-grid";
 import { SiteFooter } from "../../components/site-footer";
 import { SiteNav } from "../../components/site-nav";
@@ -38,14 +40,30 @@ const pricingSchema = {
       },
       description:
         "$10 per user per month, unlimited users. SSO/SAML, Extension Marketplace, distributed keys, cloud automations, basic analytics, standard support included."
+    },
+    {
+      "@type": "Offer",
+      name: "Enterprise",
+      price: "25",
+      priceCurrency: "USD",
+      url: "https://app.openworklabs.com/dashboard/billing?plan=enterprise",
+      availability: "https://schema.org/InStock",
+      priceSpecification: {
+        "@type": "UnitPriceSpecification",
+        price: "25",
+        priceCurrency: "USD",
+        unitText: "user per month"
+      },
+      description:
+        "$25 per user per month by card. Everything in Team plus SCIM, desktop policies, usage analytics, audit log and white-labeling. Annual contracts available."
     }
   ]
 };
 
 export const metadata = withSocialMetadata({
-  title: "OpenWork Pricing — Free for up to 5 users, Team $10 per user with SSO",
+  title: "OpenWork Pricing — Free for up to 5 users, Team $10 and Enterprise $25 per user",
   description:
-    "OpenWork Cloud Free plan for up to 5 users; Team is $10 per user/month with SSO; self-hosting is free for organizations up to 5 users. Enterprise adds SCIM and desktop policies on an annual contract.",
+    "OpenWork Cloud Free plan for up to 5 users; Team is $10 per user/month with SSO; self-hosting is free for organizations up to 5 users. Enterprise is $25 per user/month and adds SCIM, desktop policies and audit logs, by card or on an annual contract.",
   alternates: {
     canonical: "/pricing"
   },
@@ -57,6 +75,7 @@ export const metadata = withSocialMetadata({
 
 export default async function PricingPage() {
   const github = await getGithubData();
+  const phone = supportsPhoneOnboarding((await headers()).get("user-agent") ?? "");
   const callUrl = process.env.NEXT_PUBLIC_CAL_URL || "/enterprise#book";
 
   return (
@@ -68,6 +87,8 @@ export default async function PricingPage() {
             stars={github.stars}
             callUrl={callUrl}
             active="pricing"
+            mobilePrimaryHref={phone ? phoneOnboarding.href : undefined}
+            mobilePrimaryLabel={phone ? phoneOnboarding.label : undefined}
           />
         </div>
 
@@ -79,6 +100,7 @@ export default async function PricingPage() {
           </section>
 
           <PricingGrid
+            freeCta={phone ? phoneOnboarding : undefined}
             callUrl={callUrl}
             showHeader={false}
           />

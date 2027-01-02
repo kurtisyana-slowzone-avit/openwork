@@ -13,6 +13,7 @@ export type ProviderPlacement = "in-sandbox" | "host-machine" | "client-machine"
 export type LogFormat = "pretty" | "json";
 
 export interface WorkspaceConfig {
+  chatHome?: boolean;
   id?: string;
   path: string;
   name?: string;
@@ -29,6 +30,7 @@ export interface WorkspaceConfig {
 }
 
 export interface WorkspaceInfo {
+  chatHome?: boolean;
   id: string;
   name: string;
   path: string;
@@ -88,6 +90,7 @@ export type DesktopFreeHost = Partial<DesktopFreeSigner> & {
 };
 
 export interface ServerConfig {
+  desktopWorkspaceMcpApps?: boolean;
   host: string;
   port: number;
   token: string;
@@ -126,6 +129,7 @@ export interface Capabilities {
   serverVersion: string;
   opencodeVersion: string;
   providerSync: true;
+  savedChatHome: true;
   skills: { read: boolean; write: boolean; source: "openwork" | "opencode" };
   plugins: { read: boolean; write: boolean };
   mcp: { read: boolean; write: boolean };

@@ -3,6 +3,7 @@ import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-quer
 import { z } from "zod";
 
 import type { Client, ModelRef, ProviderListItem } from "../../app/types";
+import { isGroqClassifier, reservedEffort } from "../../app/lib/model-behavior";
 import { unwrap } from "../../app/lib/opencode";
 import { dispatchNewProviders, subscribeProviderCatalogChanges, type ProviderCatalogScope } from "../../app/lib/provider-events";
 import { liveProviderSyncStatusQueryKey, usesLiveProviderSync, type LiveProviderSyncStatus } from "../domains/connections/provider-auth/live-provider-sync";
@@ -11,7 +12,12 @@ import type { ConfigProvidersResponse, ProviderListResponse } from "@opencode-ai
 export const PROVIDER_LIST_CACHE_MS = 5 * 60 * 1000;
 const PROVIDER_LIST_QUERY_ROOT = ["opencode-provider-list"] as const;
 const PROVIDER_CATALOG_QUERY_ROOT = ["opencode-provider-catalog"] as const;
+const GATEWAY_ASSIGNMENTS_QUERY_ROOT = ["pre-workspace-gateway-models"] as const;
 const SAVED_PROVIDER_LIST_PREFIX = "openwork.providerList.v1:";
+
+export function gatewayAssignmentsQueryKey(organizationId: string) {
+  return [...GATEWAY_ASSIGNMENTS_QUERY_ROOT, organizationId] as const;
+}
 
 export type ConnectedProviderSnapshot = Array<{
   id: string;
@@ -61,6 +67,7 @@ export async function refreshProviderListQueries(queryClient: QueryClient) {
 export function clearProviderListQueries(queryClient: QueryClient) {
   queryClient.removeQueries({ queryKey: PROVIDER_LIST_QUERY_ROOT });
   queryClient.removeQueries({ queryKey: PROVIDER_CATALOG_QUERY_ROOT });
+  queryClient.removeQueries({ queryKey: GATEWAY_ASSIGNMENTS_QUERY_ROOT });
   connectedProviderSnapshots.clear();
   connectedProviderSnapshotChanges.clear();
   clearSavedProviderLists();
@@ -162,7 +169,7 @@ function saveProviderList(directory: string | null | undefined, value: ProviderL
     },
   };
   try {
-    storage.setItem(savedProviderListKey(directory), JSON.stringify(saved));
+    storage.setItem(savedProviderListKey(directory), JSON.stringify(saved, (key, item: unknown) => reservedEffort(key) ? undefined : item));
   } catch {
   }
 }
@@ -221,6 +228,7 @@ export function isModelAvailableInConnectedProviders(
   model: ModelRef | null | undefined,
 ) {
   if (!model?.providerID || !model.modelID) return true;
+  if (isGroqClassifier(model.providerID, model.modelID)) return false;
   return getConnectedProviderItems(value).some(
     (provider) => provider.id === model.providerID && Boolean(provider.models?.[model.modelID]),
   );

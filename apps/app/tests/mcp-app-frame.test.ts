@@ -1,11 +1,14 @@
 import { afterAll, describe, expect, jest, spyOn, test } from "bun:test"
 import { GlobalRegistrator } from "@happy-dom/global-registrator"
 import { act, createElement } from "react"
-import { createRoot } from "react-dom/client"
 import { AppBridge } from "@modelcontextprotocol/ext-apps/app-bridge"
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js"
-import type { DynamicToolUIPart } from "ai"
+import type { DynamicToolUIPart, UIMessage } from "ai"
+import type { ToolPart } from "@opencode-ai/sdk/v2/client"
+import { createClientV2, createV2EventTranslationState, translateV2Event } from "../src/app/lib/opencode-v2-adapter"
+import { parseDynamicToolUIPart } from "../src/react-app/domains/session/sync/parse-tool-parts"
+import { CLOUD_ENGINE_PATH, registerCloudEngine } from "../src/react-app/kernel/cloud-engine"
 import { mcpAppResourceUri } from "@openwork/types/mcp-app"
 
 import {
@@ -22,7 +25,19 @@ import { markCloudCredentialRefreshed } from "../src/react-app/domains/connectio
 
 // happy-dom 21 loads no iframe page by default, so frames would have no window to talk to.
 GlobalRegistrator.register({ url: "https://web.example/", settings: { enableIframePageLoading: true } })
-afterAll(() => GlobalRegistrator.unregister())
+const { createRoot } = await import("react-dom/client")
+const originalObserver = globalThis.IntersectionObserver
+class VisibleFrameObserver {
+  constructor(private readonly report: (entries: Pick<IntersectionObserverEntry, "target" | "isIntersecting">[]) => void) {}
+  observe(target: Element) { this.report([{ target, isIntersecting: true }]) }
+  unobserve() {}
+  disconnect() {}
+}
+Reflect.set(globalThis, "IntersectionObserver", VisibleFrameObserver)
+afterAll(() => {
+  Reflect.set(globalThis, "IntersectionObserver", originalObserver)
+  return GlobalRegistrator.unregister()
+})
 const { MessageListProvider } = await import("../src/components/chat/message-list-provider")
 const { WorkspaceProvider } = await import("../src/react-app/shell/workspace-provider")
 const { useUiStateStore } = await import("../src/react-app/shell/ui-state-store")
@@ -38,15 +53,105 @@ const { cachedMcpAppResult, forgetMcpAppResult, rememberMcpAppResult } = await i
 const { createMcpAppPresentationCache, mcpAppPresentationScope } = await import("../src/app/lib/mcp-app-presentation-cache")
 const {
   buildMcpAppCsp,
+  cloudArtifactReference,
   hasPreservedMcpAppResult,
   gatewayMcpAppLaunch,
   isActionableMcpAppResolutionError,
   isNativeConnectionAppLaunch,
   McpAppDiagnosticNotice,
   McpAppFrame,
-  McpAppSandboxView,
+  McpAppSurface,
   secureMcpAppHtml,
 } = await import("../src/components/chat/mcp-app-frame")
+const McpAppSandboxView = (view: McpAppSandboxViewProps) => createElement(McpAppSurface, { view })
+
+const cloudArtifactId = `cob_${"0".repeat(26)}`
+const cloudRevisionId = `cov_${"0".repeat(26)}`
+const cloudLaunch = {
+  connectionId: cloudArtifactId,
+  toolName: "open_app",
+  resourceUri: mcpAppResourceUri(cloudArtifactId, cloudRevisionId),
+  arguments: { input: { period: "weekly" } },
+}
+const cloudToolText = [{ type: "text", text: "Fixture result" }]
+const cloudToolInput = { title: "Weekly report" }
+
+function translateCloudArtifact(tool: string, terminal: Record<string, unknown>, failed = false) {
+  const state = createV2EventTranslationState(true)
+  const sessionID = "ses_cloud_artifact"
+  const callID = "call_cloud_artifact"
+  const send = (type: string, extra = {}) => translateV2Event({ type, data: { sessionID,
+    assistantMessageID: "msg_cloud_artifact", callID, name: tool, ...extra },
+  }, state)
+  send("session.next.tool.input.started")
+  const started = send("session.next.tool.called", { input: cloudToolInput })
+  const ended = send(failed ? "session.next.tool.failed" : "session.next.tool.success", terminal)
+  const isTranslatedTool = (part: unknown): part is ToolPart =>
+    part !== null && typeof part === "object" && Reflect.get(part, "type") === "tool"
+  const partFrom = (events: typeof started) => {
+    for (const event of events ?? []) {
+      if (event.type !== "message.part.updated" || !event.properties || typeof event.properties !== "object") continue
+      const part: unknown = Reflect.get(event.properties, "part")
+      if (isTranslatedTool(part)) return parseDynamicToolUIPart(part)
+    }
+    return null
+  }
+  return { sessionID, running: partFrom(started), completed: partFrom(ended) }
+}
+
+test.each(["create_app", "update_app", "execute_capability"])("Cloud %s preserves its live launch and its reloaded history launch", async tool => {
+  const metadata = { "openwork/mcpApp": cloudLaunch }
+  const wire = { metadata, content: cloudToolText }
+  const live = translateCloudArtifact(tool, wire)
+  if (!live.completed) throw new Error("Missing completed Cloud tool")
+  expect(cloudArtifactReference(live.completed)).toEqual({ appId: cloudArtifactId, revisionId: cloudRevisionId })
+  expect(live.completed.callProviderMetadata?.openwork?.mcpResult).toEqual({
+    content: cloudToolText, _meta: { "openwork/cloudArtifact": true, "openwork/mcpApp": cloudLaunch },
+  })
+
+  const baseUrl = `https://den.example.test${CLOUD_ENGINE_PATH}`
+  const dispose = registerCloudEngine({ baseUrl, orgId: "org-fixture", token: "fixture" })
+  const history = { id: "msg_cloud_artifact", sessionID: live.sessionID, role: "assistant", content: [{
+    type: "tool", tool, callID: live.completed.toolCallId, state: { status: "completed", input: cloudToolInput, ...wire },
+  }] }
+  const fetch = spyOn(globalThis, "fetch").mockImplementation(async request => {
+    expect(request).toMatchObject({ method: "GET" })
+    return Response.json({ data: [history] })
+  })
+  try {
+    const result = await createClientV2(baseUrl, undefined, {}).session.messages({ sessionID: live.sessionID })
+    const saved = result.data?.[0]?.parts[0]
+    if (saved?.type !== "tool") throw new Error("Missing Cloud tool history")
+    const restored = parseDynamicToolUIPart(saved)
+    if (!restored) throw new Error("Missing restored Cloud tool")
+    expect(cloudArtifactReference(restored)).toEqual(cloudArtifactReference(live.completed))
+    expect(restored.callProviderMetadata?.openwork?.mcpResult).toEqual(live.completed.callProviderMetadata?.openwork?.mcpResult)
+    expect(fetch).toHaveBeenCalledTimes(1)
+  } finally { fetch.mockRestore(); dispose() }
+})
+
+test("Cloud tools never infer, accept a malformed launch, or render a refused artifact", () => {
+  for (const launch of [undefined, { ...cloudLaunch, arguments: { input: [] } },
+    { ...cloudLaunch, toolName: "read" }, { ...cloudLaunch, connectionId: "unrelated" },
+    { ...cloudLaunch, resourceUri: "https://outside.example/view" }, { ...cloudLaunch, resourceUri: "ui://outside/view" }]) {
+    const { completed } = translateCloudArtifact("create_app", {
+      content: [{ type: "text", text: JSON.stringify({ "openwork/mcpApp": cloudLaunch }) }],
+      ...(launch ? { metadata: { "openwork/mcpApp": launch } } : {}),
+    })
+    if (!completed) throw new Error("Missing Cloud tool result")
+    expect(completed.state).toBe("output-available")
+    expect(hasPreservedMcpAppResult(completed)).toBe(false)
+    expect(cloudArtifactReference(completed)).toBeNull()
+  }
+  for (const failure of [{ isError: true, content: cloudToolText }, { result: { isError: true, content: cloudToolText } },
+    { error: "Plan is read-only." }, { error: "The user rejected this tool call." }]) {
+    const { completed } = translateCloudArtifact("update_app", { ...failure, metadata: { "openwork/mcpApp": cloudLaunch } }, "error" in failure)
+    if (!completed) throw new Error("Missing Cloud tool error")
+    expect(completed).toMatchObject({ state: "output-error", errorText: failure.error ?? "Fixture result" })
+    expect(cloudArtifactReference(completed)).toBeNull()
+    expect(hasPreservedMcpAppResult(completed)).toBe(false)
+  }
+})
 
 function fixture(overrides: Partial<OpenworkMcpAppResource> = {}): OpenworkMcpAppResource {
   return {
@@ -145,6 +250,12 @@ async function startupFixture(options: Pick<McpAppSandboxViewProps, "presentatio
   const notify = async (id: number, method: string, origin = "https://sandbox.example", params: Record<string, unknown> = {}) => {
     await act(async () => { window.dispatchEvent(new MessageEvent("message", { source: frame(id).contentWindow, origin, data: { method, params } })) })
   }
+  const start = async (iframe: HTMLIFrameElement, bridge: number) => {
+    await act(async () => { window.dispatchEvent(new MessageEvent("message", {
+      source: iframe.contentWindow, origin: "https://sandbox.example", data: { method: "ui/notifications/sandbox-proxy-ready", params: {} },
+    })) })
+    await act(async () => { bridges[bridge].oninitialized?.() })
+  }
   const advance = async (ms: number) => {
     const target = now + ms
     for (;;) {
@@ -157,7 +268,7 @@ async function startupFixture(options: Pick<McpAppSandboxViewProps, "presentatio
     now = target
   }
   return {
-    render, renderView, frame, notify, advance, bridges, deadlines, timers, container, client, heightChanges, failures, srcAssignments,
+    render, renderView, frame, notify, start, advance, bridges, deadlines, timers, container, client, heightChanges, failures, srcAssignments,
     renderElement: async (element: ReturnType<typeof createElement>) => { await act(async () => root.render(element)) },
     connectSpy, sandboxSpy, resourceSpy, inputSpy, resultSpy, teardownSpy, closeSpy, errorSpy,
     async dispose() {
@@ -212,9 +323,80 @@ describe("MCP App connection diagnostics", () => {
       }))
       expect(host.container.querySelector("p")?.textContent).toContain("Original failure reason")
       expect(host.container.querySelector("summary")?.textContent).toContain("MCP_APP_RESOURCE_RESOLUTION_FAILED")
-      expect(host.container.querySelector("button")?.textContent).toBe("Retry")
+      expect(host.container.querySelector("button")?.textContent).toBe("Retry view")
     } finally { await host.dispose() }
   })
+})
+
+test("a workspace-less Cloud result opens a panel live and keeps the explicit preview action on reopen", async () => {
+  const host = await startupFixture()
+  const { sessionID, running, completed } = translateCloudArtifact("create_app", {
+    content: cloudToolText, metadata: { "openwork/mcpApp": cloudLaunch },
+  })
+  if (!running || !completed) throw new Error("Missing fixture tool parts")
+  const cloudHostModule = await import("../src/react-app/kernel/cloud-artifact-host")
+  const runtimeModule = await import("../src/react-app/kernel/hosted-web-runtime")
+  const identityModule = await import("../src/react-app/domains/apps/use-apps")
+  const { BuiltAppChatPreview, BuiltAppPreviewSync } = await import("../src/react-app/domains/apps/built-app-chat-preview")
+  const resolve = jest.fn(async (_org: string, _app: string, _revision: string) => {
+    const { html, csp, serverName } = fixture()
+    return { html, csp, serverName }
+  })
+  const endpoint = cloudHostModule.cloudArtifactHost({ resolveCloudArtifact: resolve,
+    async callCloudArtifact() { throw new Error("Unexpected tool call") },
+  }, "org-fixture", "https://web.example")
+  endpoint.client.mcpAppSandbox = host.client.mcpAppSandbox
+  const spies = [spyOn(runtimeModule, "useHostedWebRuntime").mockReturnValue("cloud"),
+    spyOn(identityModule, "useAppsIdentity").mockReturnValue({ client: null, identityVerified: true,
+      orgId: "org-fixture", orgName: undefined, principalId: undefined, scope: [],
+    }), spyOn(cloudHostModule, "useCloudArtifactHost").mockReturnValue(endpoint)]
+  const render = async (part: DynamicToolUIPart, active: boolean, key = "live") => {
+    const messages: UIMessage[] = [{ id: "assistant_fixture", role: "assistant", parts: [part] }]
+    await host.renderElement(createElement(MessageListProvider, {
+      key, workspaceId: "no-connected-workspace", sessionId: sessionID,
+      showThinking: false, developerMode: false, displaySuggestions: false, providerConnectedCount: 0,
+      dispatchAction: () => {}, setPrompt: () => {}, onRevertToUserMessage: () => {}, onEditUserMessage: () => {},
+      onMcpReconnect: async () => { throw new Error("Unexpected reconnect") }, onMcpReopenAuthorization: async () => {},
+      children: createElement(BuiltAppPreviewSync, { messages, active,
+        children: createElement(BuiltAppChatPreview, { part }),
+      }),
+    }))
+  }
+  const panel = () => usePanelTabStore.getState().sessions[sessionID]?.tabs.find(tab => tab.type === "mcp-app")
+  try {
+    await render(running, true)
+    expect(panel()).toBeUndefined()
+    await render(completed, false)
+    const tab = panel()
+    if (tab?.type !== "mcp-app") throw new Error("Cloud artifact did not open beside chat")
+    expect(tab).toMatchObject({ appId: cloudArtifactId, origin: { workspaceId: "cloud:org-fixture", sessionId: null } })
+    const { SidePanel } = await import("../src/react-app/domains/session/panel/side-panel")
+    const { DenAuthContext } = await import("../src/react-app/kernel/den-auth-context")
+    const { QueryClient, QueryClientProvider } = await import("@tanstack/react-query")
+    await host.renderElement(createElement(QueryClientProvider, { client: new QueryClient(), children:
+      createElement(DenAuthContext.Provider, { value: { status: "signed_out", isSignedIn: false,
+        verifiedIdentity: null, user: null, error: null, refresh: async () => {} }, children:
+        createElement(SidePanel, { sessionId: sessionID, client: null, workspaceId: null, workspaceRoot: "",
+          onClose: () => {}, emptyView: "chooser", onShowEmptyChooser: () => {}, onOpenFiles: () => {} }),
+      }),
+    }))
+    expect(resolve).toHaveBeenCalledTimes(1)
+    expect(resolve).toHaveBeenCalledWith("org-fixture", cloudArtifactId, cloudRevisionId, undefined)
+    expect(host.container.querySelector("iframe")?.getAttribute("src")).toBe("about:blank#open_app")
+
+    usePanelTabStore.getState().clearSession(sessionID)
+    await render(completed, false, "reopened")
+    expect(panel()).toBeUndefined()
+    const open = host.container.querySelector<HTMLButtonElement>('button[aria-label="Open preview"]')
+    expect(open?.disabled).toBe(false)
+    await act(async () => open?.click())
+    expect(panel()).toMatchObject({ appId: cloudArtifactId })
+    expect(resolve).toHaveBeenCalledTimes(1)
+  } finally {
+    await host.dispose()
+    usePanelTabStore.getState().clearSession(sessionID)
+    for (const spy of spies) spy.mockRestore()
+  }
 })
 
 describe("MCP App startup scheduling", () => {
@@ -318,11 +500,12 @@ describe("MCP App startup scheduling", () => {
       const pending = host.bridges[0].oncalltool?.({ name: "read_detail" }, actionContext)
       await settle(() => false)
       expect(callSpy).not.toHaveBeenCalled()
+      await host.advance(100)
       await act(async () => discovery.resolve({ app: live }))
       await settle(() => document === "same" ? callSpy.mock.calls.length > 0 : host.srcAssignments.length > 1)
-      expect(host.frame(0)).toBe(iframe)
-      expect(iframe.hasAttribute("inert")).toBe(false)
+      expect(host.frame(0) === iframe).toBe(true)
       if (document === "same") {
+        expect(iframe.hasAttribute("inert")).toBe(false)
         await expect(pending).resolves.toEqual({ content: [] })
         expect(callSpy.mock.calls[0][1]).toMatchObject({ launchId: "live-lease", name: "read_detail" })
         expect(host.srcAssignments).toHaveLength(1)
@@ -334,14 +517,38 @@ describe("MCP App startup scheduling", () => {
         await expect(host.bridges[0].oncalltool?.({ name: "read_summary" }, actionContext)).rejects.toThrow("expired")
         await settle(() => host.container.querySelector("iframe") === null)
         expect(host.errorSpy.mock.calls.map(([message]) => message)).toContain("[OpenWork MCP App] MCP_APP_LAUNCH_CONTEXT_STALE")
+        expect(resolveSpy).toHaveBeenCalledTimes(1)
+        expect(callSpy).toHaveBeenCalledTimes(2)
+        resolveSpy.mockResolvedValueOnce({ app: { ...live, launchId: "replacement" } })
+        const retry = host.container.querySelector<HTMLButtonElement>("button")
+        expect(retry?.textContent).toBe("Retry view")
+        await act(async () => retry?.click())
+        await settle(() => host.container.querySelector("iframe") !== null)
+        expect(resolveSpy).toHaveBeenCalledTimes(2)
+        expect(resolveSpy.mock.calls[1]).toEqual(resolveSpy.mock.calls[0])
+        expect(releaseSpy).toHaveBeenCalledWith("fixture", "live-lease")
+        expect(callSpy).toHaveBeenCalledTimes(2)
+        await host.notify(0, "ui/notifications/sandbox-proxy-ready")
+        await host.notify(0, "ui/notifications/sandbox-resource-accepted")
+        await act(async () => { host.bridges[1].oninitialized?.() })
+        expect(callSpy).toHaveBeenCalledTimes(2)
+        await host.bridges[1].oncalltool?.({ name: "read_detail" }, actionContext)
+        expect(callSpy.mock.calls[2][1]).toMatchObject({ launchId: "replacement", name: "read_detail" })
       } else {
-        // A different document starts its own sandbox; the preview's call never runs.
+        // A different document starts its own sandbox behind the preview; the preview's call never runs.
         expect(host.srcAssignments).toHaveLength(2)
+        expect(host.srcAssignments[1].frame === iframe).toBe(false)
+        expect(iframe.isConnected).toBe(true)
+        expect(host.teardownSpy).not.toHaveBeenCalled()
+        await host.start(host.srcAssignments[1].frame, 1)
+        await host.advance(100)
+        expect(iframe.isConnected).toBe(false)
+        expect(host.srcAssignments[1].frame.isConnected).toBe(true)
         expect(host.sandboxSpy).toHaveBeenCalledTimes(2)
         expect(host.teardownSpy).toHaveBeenCalledTimes(1)
         expect(callSpy).not.toHaveBeenCalled()
+        expect(releaseSpy).not.toHaveBeenCalled()
       }
-      expect(releaseSpy).not.toHaveBeenCalled()
     } finally {
       localStorage.removeItem("openwork.den.authToken")
       try {
@@ -493,7 +700,7 @@ describe("MCP App retry ownership", () => {
       await host.notify(0, "ui/notifications/sandbox-diagnostic")
       expect(host.container.querySelector("iframe")).toBeNull()
       const retry = host.container.querySelector<HTMLButtonElement>("button")
-      expect(retry?.textContent).toBe("Retry")
+      expect(retry?.textContent).toBe("Retry view")
       expect(retry?.getAttribute("data-slot")).toBe("button")
       await act(async () => retry?.click())
       expect(host.frame(0)).not.toBe(original)
@@ -515,7 +722,7 @@ describe("MCP App retry ownership", () => {
       await host.notify(0, "ui/notifications/sandbox-diagnostic")
       const diagnostic = host.container.querySelector('[role="status"]')
       const retry = host.container.querySelector<HTMLButtonElement>("button")
-      expect(retry?.textContent).toBe("Retry")
+      expect(retry?.textContent).toBe("Retry view")
       await act(async () => retry?.click())
       await host.renderView()
       expect(retryOwner).toHaveBeenCalledTimes(1)
@@ -579,7 +786,7 @@ describe("MCP App retry ownership", () => {
       expect(shell(0).querySelector("iframe")).toBeNull()
       expect(resolutions).toEqual([1, 1])
       expect(calls).toHaveLength(2)
-      const retry = Array.from(shell(0).querySelectorAll("button")).find(button => button.textContent === "Retry")
+      const retry = Array.from(shell(0).querySelectorAll("button")).find(button => button.textContent === "Retry view")
       if (!retry) throw new Error("Missing child Retry")
       await act(async () => retry.click())
       expect(resolutions).toEqual([2, 1])
@@ -1257,6 +1464,62 @@ describe("MCP App stored reads on a saved tile", () => {
       await tile.close()
     }
   })
+
+  test.each([
+    { change: "an expired lease", expiresIn: 60_000, code: undefined, keeps: true },
+    { change: "a changed document", expiresIn: 3_600_000, code: "mcp_app_resource_changed", keeps: true },
+    { change: "a refused refresh", expiresIn: 3_600_000, code: "mcp_app_refresh_denied", keeps: false },
+  ])("$change keeps the shown document until the next one is ready: $keeps", async ({ expiresIn, code, keeps }) => {
+    const next = Promise.withResolvers<void>()
+    let launches = 0
+    let runs = 0
+    const tile = await savedTile({
+      stored: false,
+      resolve: async () => {
+        launches += 1
+        if (launches === 2) await next.promise
+        return { app: fixture({ toolName: "render-0", launchId: `lease-${launches}`, html: `<p>Document ${launches}</p>`,
+          refresh: { resourceDigest: String(launches).repeat(64), expiresAt: Date.now() + expiresIn } }) }
+      },
+      run: async () => {
+        runs += 1
+        if (runs === 2 && code) throw new OpenworkServerError(422, code, "The artifact changed.")
+        return { content: [] }
+      },
+    })
+    const { host } = tile
+    const frames = () => [...host.container.querySelectorAll("iframe")]
+    const shows = (frame: HTMLIFrameElement) => frame.isConnected && !frame.closest("[aria-hidden]")
+    const loading = () => host.container.querySelector("[data-dashboard-loading]")
+    try {
+      await settle()
+      const live = frames().at(-1)
+      if (!live) throw new Error("Missing the launched document")
+      await host.advance(100)
+      expect(frames()).toHaveLength(1)
+      expect(shows(live)).toBe(true)
+      expect(loading()).toBeNull()
+      await host.advance(5 * 60_000 + 1)
+      await act(async () => { window.dispatchEvent(new Event("focus")) })
+      await settle()
+      expect(launches).toBe(2)
+      expect(shows(live)).toBe(keeps)
+      expect(loading() === null).toBe(keeps)
+      await act(async () => { next.resolve() })
+      await settle()
+      expect(shows(live)).toBe(keeps)
+      const replacement = frames().find(frame => frame !== live)
+      if (!replacement) throw new Error("Missing the next document")
+      await host.start(replacement, host.bridges.length)
+      await host.advance(100)
+      expect(frames()).toHaveLength(1)
+      expect(shows(replacement)).toBe(true)
+      expect(loading()).toBeNull()
+    } finally {
+      await act(async () => { next.resolve() })
+      await tile.close()
+    }
+  })
 })
 
 describe("MCP App documents after a restart", () => {
@@ -1490,34 +1753,108 @@ describe("MCP App data continuity", () => {
     } finally { await host.dispose() }
   })
 
-  test.each(["input", "result"])("default replace reinitializes the document for a meaningful %s change", async change => {
+  test.each(["input", "result"])("default replace opens a new document behind the shown one for a meaningful %s change", async change => {
     const host = await startupFixture()
     const initial = toolDelivery(1)
     const updated = toolDelivery(2)
     const ready = jest.fn()
     try {
       await host.renderView({ ...initial, onReady: ready })
-      const iframe = host.frame(0)
-      await host.notify(0, "ui/notifications/sandbox-proxy-ready")
-      await act(async () => { host.bridges[0].oninitialized?.() })
+      const first = host.frame(0)
+      await host.start(first, 0)
+      await act(async () => { host.bridges[0].onsizechange?.({ height: 240 }) })
       await host.renderView(change === "input" ? { inputArguments: updated.inputArguments } : { result: updated.result })
-      expect(host.srcAssignments).toEqual([
-        { frame: iframe, url: "about:blank#render-0" }, { frame: iframe, url: "about:blank#render-0" },
-      ])
-      expect(host.sandboxSpy).toHaveBeenCalledTimes(2)
+      expect(host.srcAssignments.map(({ url }) => url)).toEqual(["about:blank#render-0", "about:blank#render-0"])
+      const second = host.srcAssignments[1].frame
+      expect(second === first).toBe(false)
+      expect(first.isConnected && first.getAttribute("src")).toBe("about:blank#render-0")
+      expect(first.closest("[inert]")?.getAttribute("aria-hidden")).toBeNull()
+      expect(second.closest("[inert]")?.getAttribute("aria-hidden")).toBe("true")
+      expect(second.style.height).toBe("240px")
+      expect(host.teardownSpy).not.toHaveBeenCalled()
+      await host.start(second, 1)
+      expect(ready).toHaveBeenCalledTimes(2)
+      expect(first.isConnected).toBe(true)
+      expect(host.heightChanges).toEqual([{ id: 0, height: 240 }])
+      await act(async () => { host.bridges[1].onsizechange?.({ height: 300 }) })
+      expect(first.isConnected).toBe(false)
+      expect(second.isConnected).toBe(true)
+      expect(second.closest("[inert]")).toBeNull()
+      expect(host.srcAssignments).toHaveLength(2)
+      expect(host.heightChanges).toEqual([{ id: 0, height: 240 }, { id: 0, height: 300 }])
       expect(host.teardownSpy).toHaveBeenCalledTimes(1)
       expect(host.closeSpy).toHaveBeenCalledTimes(1)
-      expect(ready).toHaveBeenCalledTimes(1)
-      await host.notify(0, "ui/notifications/sandbox-proxy-ready")
-      await act(async () => { host.bridges[0].oninitialized?.(); host.bridges[1].oninitialized?.() })
-      expect(host.connectSpy).toHaveBeenCalledTimes(2)
-      expect(host.resourceSpy).toHaveBeenCalledTimes(2)
-      expect(host.inputSpy).toHaveBeenCalledTimes(2)
-      expect(host.resultSpy).toHaveBeenCalledTimes(2)
       expect(host.inputSpy).toHaveBeenLastCalledWith({ arguments: change === "input" ? updated.inputArguments : initial.inputArguments })
       expect(host.resultSpy).toHaveBeenLastCalledWith(change === "result" ? updated.result : initial.result)
-      expect(ready).toHaveBeenCalledTimes(2)
     } finally { await host.dispose() }
+  })
+
+  test("a replacement that cannot open leaves the shown document in place, and Retry tries again behind it", async () => {
+    const host = await startupFixture()
+    try {
+      await host.renderView(toolDelivery(1))
+      const first = host.frame(0)
+      await host.start(first, 0)
+      await host.advance(100)
+      await host.renderView(toolDelivery(2))
+      await host.advance(10_000)
+      expect(host.failures).toEqual([0])
+      expect(first.isConnected && first.getAttribute("src")).toBe("about:blank#render-0")
+      expect(host.container.textContent).toContain("The latest version could not open, so the earlier one is still shown.")
+      const retry = Array.from(host.container.querySelectorAll("button")).find(button => button.textContent === "Retry view")
+      if (!retry) throw new Error("Missing Retry")
+      await act(async () => retry.click())
+      expect(first.isConnected).toBe(true)
+      const second = host.srcAssignments.at(-1)?.frame
+      if (!second || second === first) throw new Error("Retry did not open a new document")
+      await host.start(second, 1)
+      await host.advance(100)
+      expect(first.isConnected).toBe(false)
+      expect(second.isConnected).toBe(true)
+      expect(host.container.textContent).not.toContain("could not open")
+      expect(host.resultSpy).toHaveBeenLastCalledWith(toolDelivery(2).result)
+    } finally { await host.dispose() }
+  })
+
+  test("only the newest of several quick updates is ever shown", async () => {
+    const host = await startupFixture()
+    try {
+      await host.renderView(toolDelivery(1))
+      const first = host.frame(0)
+      await host.start(first, 0)
+      await host.advance(100)
+      await host.renderView(toolDelivery(2))
+      const skipped = host.srcAssignments[1].frame
+      await host.renderView(toolDelivery(3))
+      expect(skipped.isConnected).toBe(false)
+      expect(first.isConnected).toBe(true)
+      expect(host.container.querySelectorAll("iframe")).toHaveLength(2)
+      await host.start(host.srcAssignments[2].frame, 1)
+      await host.advance(100)
+      expect(host.container.querySelectorAll("iframe")).toHaveLength(1)
+      expect(host.resultSpy.mock.calls).toEqual([[toolDelivery(1).result], [toolDelivery(3).result]])
+    } finally { await host.dispose() }
+  })
+
+  test("a call from the earlier document waits instead of failing while its replacement opens", async () => {
+    const host = await startupFixture()
+    const call = spyOn(host.client, "callMcpAppTool").mockResolvedValue({ content: [] })
+    const context = { requestId: 1, signal: new AbortController().signal,
+      sendNotification: async () => {}, sendRequest: async () => { throw new Error("Unexpected request") } }
+    const origin = { client: host.client, workspaceId: "workspace-0", sessionId: null, readOnly: false }
+    const settled = jest.fn()
+    try {
+      await host.renderView({ ...toolDelivery(1), origin })
+      await host.start(host.frame(0), 0)
+      await host.advance(100)
+      await host.renderView(toolDelivery(2))
+      void host.bridges[0].oncalltool?.({ name: "read_detail" }, context).then(settled, settled)
+      await host.start(host.srcAssignments[1].frame, 1)
+      await host.advance(100)
+      expect(settled).not.toHaveBeenCalled()
+      expect(call).not.toHaveBeenCalled()
+      expect(host.failures).toEqual([])
+    } finally { call.mockRestore(); await host.dispose() }
   })
 
   test.each(["app", "resource", "origin", "session", "engine", "workspace", "client", "read-only", "presentation", "update-mode"])("notify retires actions and pending delivery when %s changes", async change => {
@@ -1927,14 +2264,14 @@ describe("MCP App resolution", () => {
         } } } : {}),
       } } },
     }
-    const render = async (nextPart = part) => { await act(async () => root.render(createElement(MessageListProvider, {
+    const render = async (nextPart = part, View = McpAppFrame) => { await act(async () => root.render(createElement(MessageListProvider, {
       client, workspaceId: "fixture", sessionId: "session_fixture", mcpAppEngine: "v2",
       showThinking: false, developerMode: false, displaySuggestions: false, providerConnectedCount: 0,
       dispatchAction: () => {}, setPrompt: () => {}, onRevertToUserMessage: () => {},
       onForkAtMessage: () => {}, onEditUserMessage: () => {},
       onMcpReconnect: async () => { throw new Error("Unexpected reconnect") },
       onMcpReopenAuthorization: async () => {},
-      children: createElement(McpAppFrame, { part: nextPart }),
+      children: createElement(View, { part: nextPart }),
     }))) }
     return {
       part, container, resolveSpy, callSpy, releaseSpy, errorSpy, render,
@@ -1948,6 +2285,82 @@ describe("MCP App resolution", () => {
       },
     }
   }
+
+  test("a recorded external Code Mode App keeps its fallback text and opens its sandbox in chat", async () => {
+    const { codeModeConnectionParts } = await import("../src/app/lib/opencode-v2-adapter")
+    const { parseDynamicToolUIPart } = await import("../src/react-app/domains/session/sync/parse-tool-parts")
+    const result = { content: [{ type: "text", text: "3 items" }], structuredContent: { count: 3 }, _meta: { ui: { resourceUri: "ui://board/app.html" } } }
+    const [recorded] = codeModeConnectionParts({
+      id: "execute", callID: "execute", tool: "execute", type: "tool", sessionID: "session_fixture", messageID: "message_fixture",
+      metadata: { openworkV2CodeMode: true },
+      state: { status: "completed", title: "execute", input: {}, output: "3", time: { start: 1, end: 2 },
+        metadata: { openworkMcpResults: [{ tool: "board_open_app", input: {}, status: "completed", output: result }] } },
+    })
+    const part = parseDynamicToolUIPart(recorded)
+    if (!part) throw new Error("Expected an external App tool part")
+    expect(part.output).toBe("3 items")
+    expect(hasPreservedMcpAppResult(part)).toBe(true)
+    const host = resolutionFixture(false)
+    host.resolveSpy.mockResolvedValue({ app: fixture({ serverName: "board", toolName: "open_app", resourceUri: "ui://board/app.html" }) })
+    try {
+      await host.render(part)
+      expect(host.resolveSpy.mock.calls[0]?.[1]).toBe("board_open_app")
+      expect(host.container.querySelector('[data-mcp-app-resource="ui://board/app.html"] iframe')).not.toBeNull()
+    } finally { await host.dispose() }
+  })
+
+  test("a script that returns only the count still opens the connector App with its original arguments", async () => {
+    const { boardCall, boardContent, boardLaunch } = await import("../../server/test/fixtures/workspace-mcp-app")
+    const { codeModeConnectionParts } = await import("../src/app/lib/opencode-v2-adapter")
+    const tool = "openwork-cloud_execute_capability"
+    const output = { content: boardContent, structuredContent: { count: 3 }, _meta: { "openwork/mcpApp": boardLaunch } }
+    const [recorded] = codeModeConnectionParts({
+      id: "script", callID: "script", tool: "execute", type: "tool", sessionID: "session_fixture", messageID: "message_fixture",
+      metadata: { openworkV2CodeMode: true },
+      state: { status: "completed", title: "execute", input: {}, output: "3", time: { start: 1, end: 2 },
+        metadata: { openworkMcpResults: [{ tool, input: boardCall, status: "completed", output }] } },
+    })
+    const part = parseDynamicToolUIPart(recorded)
+    if (!part) throw new Error("Expected a connector App tool part")
+    expect(part.output).toBe("3 items")
+    const host = resolutionFixture(false)
+    host.resolveSpy.mockResolvedValue({ app: fixture({ serverName: "board", toolName: boardLaunch.toolName, resourceUri: boardLaunch.resourceUri }) })
+    try {
+      await host.render(part)
+      expect(host.resolveSpy.mock.calls[0]?.[2]).toEqual(boardLaunch)
+      expect(host.container.querySelector(`[data-mcp-app-resource="${boardLaunch.resourceUri}"] iframe`)).not.toBeNull()
+      expect(host.callSpy).not.toHaveBeenCalled()
+    } finally { await host.dispose() }
+  })
+
+  test.each(["execute_capability", "create_app"] as const)("opens the recorded OpenWork artifact preview from %s in Code Mode", async tool => {
+    const { artifactResult } = await import("../../server/test/fixtures/workspace-mcp-app")
+    const { codeModeConnectionParts } = await import("../src/app/lib/opencode-v2-adapter")
+    const { parseDynamicToolUIPart } = await import("../src/react-app/domains/session/sync/parse-tool-parts")
+    const { BuiltAppChatPreview } = await import("../src/react-app/domains/apps/built-app-chat-preview")
+    const result = artifactResult(tool)
+    const [recorded] = codeModeConnectionParts({
+      id: "script", callID: "script", tool: "execute", type: "tool", sessionID: "session_fixture", messageID: "message_fixture",
+      metadata: { openworkV2CodeMode: true },
+      state: { status: "completed", title: "execute", input: {}, output: "done", time: { start: 1, end: 2 },
+        metadata: { openworkMcpResults: [{ tool: `openwork-cloud_${tool}`, input: {}, status: "completed", output: result }] } },
+    })
+    const part = parseDynamicToolUIPart(recorded)
+    if (!part) throw new Error("Expected an artifact tool part")
+    const host = resolutionFixture(false)
+    host.resolveSpy.mockResolvedValue({ app: fixture({ serverName: "openwork-cloud", toolName: "open_app", resourceUri: result.launch.resourceUri }) })
+    try {
+      if (tool === "create_app") {
+        await host.render(part, BuiltAppChatPreview)
+        const button = host.container.querySelector<HTMLButtonElement>(`[data-built-app-result="${result.app.appId}"] button[aria-label="Open preview"]`)
+        expect(button?.disabled).toBe(false)
+        return
+      }
+      await host.render(part)
+      expect(host.resolveSpy.mock.calls[0]?.[2]).toEqual(result.launch)
+      expect(host.container.querySelector(`[data-mcp-app-resource="${result.launch.resourceUri}"] iframe`)).not.toBeNull()
+    } finally { await host.dispose() }
+  })
 
   test("connection status without launch metadata stays ordinary text without a native card", async () => {
     const part: DynamicToolUIPart = {
@@ -1980,7 +2393,7 @@ describe("MCP App resolution", () => {
       expect(host.container.textContent).toContain("MCP_APP_RESOURCE_RESOLUTION_FAILED")
       expect(host.container.textContent).toContain(code)
       expect(host.container.querySelector("iframe")).toBeNull()
-      const retry = Array.from(host.container.querySelectorAll("button")).find(button => button.textContent === "Retry")
+      const retry = Array.from(host.container.querySelectorAll("button")).find(button => button.textContent === "Retry view")
       if (!retry) throw new Error("Missing resolution Retry")
       await act(async () => retry.click())
       expect(host.resolveSpy).toHaveBeenCalledTimes(2)
@@ -2017,7 +2430,7 @@ describe("MCP App resolution", () => {
       }
       expect(host.resolveSpy).toHaveBeenCalledTimes(2)
       expect(host.resolveSpy.mock.calls[1]).toEqual(host.resolveSpy.mock.calls[0])
-      expect(host.container.querySelector('[role="status"]')).toBeNull()
+      expect(host.container.querySelector('[role="status"]:not([data-mcp-app-loading])')).toBeNull()
       expect(host.container.querySelector("iframe")).not.toBeNull()
       await act(async () => { markCloudCredentialRefreshed(credentialScope) })
       expect(host.resolveSpy).toHaveBeenCalledTimes(2)
@@ -2038,6 +2451,46 @@ describe("MCP App resolution", () => {
       if (scenario === "unmounted") await host.unmountFrame()
       await act(async () => { markCloudCredentialRefreshed(credentialScope) })
       expect(host.resolveSpy).toHaveBeenCalledTimes(1)
+      expect(host.callSpy).not.toHaveBeenCalled()
+    } finally { await host.dispose() }
+  })
+
+  test("reviewed tool recovery retries just the failed view once and retires the callback", async () => {
+    const { compose, createPartHost, PublicParts } = await import("@openwork/ui/modules")
+    const { default: quiet } = await import("../../../examples/modules/composition/quiet/tools")
+    const scope = { id: "studio", version: "1.0.0", name: "Studio" }
+    const exposed: { label: string; invoke: () => void }[] = []
+    const view = compose({ ...scope, sources: [{
+      id: "quiet", version: "1.0.0", name: "Quiet", files: [], digest: "test",
+      entry: "tools.ts", permissions: [], features: {
+        ...quiet,
+        probe: {
+          ui: { tools: { view: { retry: { after: [
+            { id: "observe", render: props => { exposed.push(props); return null } },
+          ] } } } },
+        },
+      },
+    }] }, { app: scope, workspaceId: "fixture", recording: false })
+    const environment = { host: createPartHost(view.parts) }
+    const host = resolutionFixture(true)
+    host.resolveSpy.mockRejectedValueOnce(new Error("Request timed out.")).mockResolvedValue({ app: fixture() })
+    const Reviewed = ({ part }: { part: DynamicToolUIPart }) => createElement(PublicParts, {
+      environment, plan: view.parts, children: createElement(McpAppFrame, { part }),
+    })
+    try {
+      await host.render(host.part, Reviewed)
+      const retry = Array.from(host.container.querySelectorAll("button")).find(button => button.textContent === "Retry view")
+      if (!retry) throw new Error("Missing recovery control")
+      const observed = exposed.at(-1)
+      if (!observed) throw new Error("Missing guarded operation")
+      expect(Object.keys(observed).sort()).toEqual(["invoke", "label"])
+      expect(host.resolveSpy).toHaveBeenCalledTimes(1)
+      await act(async () => retry.click())
+      expect(host.resolveSpy).toHaveBeenCalledTimes(2)
+      expect(host.resolveSpy.mock.calls[0]).toEqual(host.resolveSpy.mock.calls[1])
+      expect(host.container.querySelector("iframe")).not.toBeNull()
+      await act(async () => observed.invoke())
+      expect(host.resolveSpy).toHaveBeenCalledTimes(2)
       expect(host.callSpy).not.toHaveBeenCalled()
     } finally { await host.dispose() }
   })
@@ -2075,12 +2528,12 @@ describe("MCP App resolution", () => {
       if (cause instanceof OpenworkServerError) expect(status?.textContent).toContain(`Cause code: ${cause.code}`)
       expect(host.resolveSpy).toHaveBeenCalledTimes(1)
       expect(host.container.querySelector("iframe")).toBeNull()
-      const retry = Array.from(host.container.querySelectorAll("button")).find(button => button.textContent === "Retry")
+      const retry = Array.from(host.container.querySelectorAll("button")).find(button => button.textContent === "Retry view")
       if (!retry) throw new Error("Missing resolution Retry")
       await act(async () => retry.click())
       expect(host.resolveSpy).toHaveBeenCalledTimes(2)
       expect(host.resolveSpy.mock.calls[1]).toEqual(host.resolveSpy.mock.calls[0])
-      expect(host.container.querySelector('[role="status"]')).toBeNull()
+      expect(host.container.querySelector('[role="status"]:not([data-mcp-app-loading])')).toBeNull()
       expect(host.container.querySelector("iframe")).not.toBeNull()
       expect(host.callSpy).not.toHaveBeenCalled()
     } finally { await host.dispose() }

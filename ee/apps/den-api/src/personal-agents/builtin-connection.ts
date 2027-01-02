@@ -12,6 +12,7 @@ import {
   type OpenWorkOperation,
 } from "./openwork-operation-policy.js"
 import { personalAgentExecutionContext, personalAgentPolicyRefusal } from "./permissions-dispatch.js"
+import { recordPermissionDecision } from "./record-permissions.js"
 
 export { OPENWORK_CONNECTION_ID, OPENWORK_CONNECTION_NAME, SKILLS_CONNECTION_ID, SKILLS_CONNECTION_NAME }
 export { REMOTE_SESSION_AGENT_TOOLS, personalAgentRemoteSessionToolForExecution, remoteSessionAgentTool } from "./remote-session-policy.js"
@@ -43,7 +44,7 @@ type PersonalAgentOperationInput = {
   connection?: { id: string; name: string }
 }
 
-export async function personalAgentOperationGate(input: PersonalAgentOperationInput): Promise<{ refusal: ToolPermissionRefusal | null; agentId: string | null }> {
+export async function personalAgentOperationGate(input: PersonalAgentOperationInput): Promise<{ refusal: ToolPermissionRefusal | null; agentId: string | null; conversationId?: string }> {
   const execution = personalAgentExecution(input.scopes)
   if (!execution) return { refusal: null, agentId: null }
   const context = await personalAgentExecutionContext(execution, input.organizationId, undefined, execution.kind === "chat" ? input.userId : undefined)
@@ -59,8 +60,21 @@ export async function personalAgentOperationGate(input: PersonalAgentOperationIn
     connection: { ...(input.connection ?? { id: OPENWORK_CONNECTION_ID, name: OPENWORK_CONNECTION_NAME }), organizationId: input.organizationId },
     tool: operationTool(input.operation),
     actingMemberId: context.memberId,
+    recordPermission: shouldCheckOpenWorkOperationPolicy(input) && (!input.connection || input.connection.id === OPENWORK_CONNECTION_ID)
+      ? (toolAlreadyAllows) => recordPermissionDecision({
+        toolAlreadyAllows,
+        operation: input.operation,
+        toolInput: input.toolInput,
+        organizationId: input.organizationId,
+        agentId: context.agentId,
+        actingMemberId: context.memberId,
+      })
+      : undefined,
   })
-  return { refusal, agentId: refusal ? null : context.agentId }
+  return {
+    refusal, agentId: refusal ? null : context.agentId,
+    ...(!refusal && "conversationId" in context && typeof context.conversationId === "string" ? { conversationId: context.conversationId } : {}),
+  }
 }
 
 export async function personalAgentOperationRefusal(input: PersonalAgentOperationInput): Promise<ToolPermissionRefusal | null> {

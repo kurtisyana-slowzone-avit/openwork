@@ -5,7 +5,8 @@ import { UntrustedMarkdown } from "@/components/markdown/untrusted-markdown"
 import { MessageList } from "@/components/chat/message-list"
 import { MessageListProvider } from "@/components/chat/message-list-provider"
 import type { ChatToolReconnectResult } from "@/components/tools/error-attribution"
-import { OpenTargetProvider, useOpenTargets } from "@/lib/target-provider"
+import { useSessionExtensions } from "@/react-app/kernel/session-extensions"
+import { ClientlessFileActionProvider } from "./clientless-file-action-provider"
 
 export function RemoteTranscriptView({
   threadKey,
@@ -29,7 +30,7 @@ export function RemoteTranscriptView({
   runStartedAt?: number | null
 }) {
   const scope = `remote:${threadKey}`
-  const host = useOpenTargets()
+  const { automationCards } = useSessionExtensions()
   const noop = useCallback(() => {}, [])
   const reconnect = useCallback(async (): Promise<ChatToolReconnectResult> => {
     throw new Error("Reconnect on the computer that runs this task.")
@@ -40,6 +41,7 @@ export function RemoteTranscriptView({
       readOnly
       assistantBubbles={assistantBubbles}
       connectorIdentities={connectorIdentities}
+      automationCards={automationCards}
       workspaceId={scope}
       sessionId={scope}
       showThinking={showThinking}
@@ -54,14 +56,14 @@ export function RemoteTranscriptView({
       onMcpReopenAuthorization={reopen}
     >
       <UntrustedMarkdown>
-        <OpenTargetProvider sessionId={host.sessionId} onOpenTarget={host.onOpenTarget}>
+        <ClientlessFileActionProvider>
           <MessageList
             messages={messages}
             status={running || waiting ? "streaming" : "ready"}
             activityStatus={waiting ? "waiting" : running ? "thinking" : "idle"}
             fallbackRunStartedAt={runStartedAt}
           />
-        </OpenTargetProvider>
+        </ClientlessFileActionProvider>
       </UntrustedMarkdown>
     </MessageListProvider>
   )

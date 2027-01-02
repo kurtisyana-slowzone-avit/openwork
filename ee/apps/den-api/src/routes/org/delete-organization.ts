@@ -20,6 +20,8 @@ import {
   ConfigObjectVersionTable,
   SkillFileBlobTable,
   ConnectedAccountTable,
+  AutomationOwnerCalendarTable,
+  ConnectorAccessRequestTable,
   ConnectorAccountTable,
   ConnectorInstanceAccessGrantTable,
   ConnectorInstanceTable,
@@ -81,6 +83,7 @@ import {
   OrganizationRoleTable,
   OrganizationTable,
   OrganizationWebOriginTable,
+  OrgProductCheckoutTable,
   OrgSubscriptionTable,
   PermissionSetPermissionTable,
   PermissionSetTable,
@@ -131,6 +134,7 @@ import { deleteComputerTeamGrants } from "../../computer-team-grant-cleanup.js"
 import { deleteOrganizationOrgSecrets } from "../../secrets/cleanup.js"
 import { deleteOrganizationListeners } from "../../listeners/repository.js"
 import { deleteOrganizationDefaultModels } from "../../default-model.js"
+import { deleteOrganizationSandboxLink } from "../../sandbox-link/store.js"
 import { deleteOrganizationWorkbotTeamSettings } from "../../workbot/team-settings.js"
 import { deleteOrganizationFeatureIntroStates } from "../../feature-intros.js"
 import { deleteOrganizationRemoteDevices } from "../../remote-devices.js"
@@ -658,6 +662,7 @@ export function registerDeleteOrganizationRoutes<T extends { Variables: OrgRoute
         await unlessResumeTableMissing("headless_resume_revocation", () => tx.delete(HeadlessResumeRevocationTable).where(eq(HeadlessResumeRevocationTable.organizationId, organizationId)))
         await tx.delete(TeamTable).where(eq(TeamTable.organizationId, organizationId))
 
+        await tx.delete(OrgProductCheckoutTable).where(eq(OrgProductCheckoutTable.organizationId, organizationId))
         await tx.delete(OrgSubscriptionTable).where(eq(OrgSubscriptionTable.organization_id, organizationId))
         await tx.delete(FreeAutoLimitEventTable).where(eq(FreeAutoLimitEventTable.organization_id, organizationId))
         await tx.delete(FreeAutoPurchaseTable).where(eq(FreeAutoPurchaseTable.organization_id, organizationId))
@@ -679,6 +684,7 @@ export function registerDeleteOrganizationRoutes<T extends { Variables: OrgRoute
         await deleteOrganizationListeners(tx, organizationId)
         await deleteOrganizationDefaultModels(tx, organizationId)
         await deleteOrganizationWorkbotTeamSettings(tx, organizationId)
+        await deleteOrganizationSandboxLink(tx, organizationId)
         await deleteOrganizationPrompts(tx, organizationId)
         await deleteOrganizationAutoRouters(tx, organizationId)
         await tx.delete(DesktopPolicyTable).where(eq(DesktopPolicyTable.organizationId, organizationId))
@@ -690,6 +696,8 @@ export function registerDeleteOrganizationRoutes<T extends { Variables: OrgRoute
         await tx.delete(OrgOAuthClientTable).where(eq(OrgOAuthClientTable.organizationId, organizationId))
         await tx.delete(ConnectedAccountTable).where(eq(ConnectedAccountTable.organizationId, organizationId))
         await tx.delete(LlmProviderMemberCredentialTable).where(eq(LlmProviderMemberCredentialTable.organizationId, organizationId))
+        await tx.delete(AutomationOwnerCalendarTable).where(eq(AutomationOwnerCalendarTable.organization_id, organizationId))
+        await tx.delete(ConnectorAccessRequestTable).where(eq(ConnectorAccessRequestTable.organizationId, organizationId))
         await tx.delete(ExternalMcpConnectionAccessGrantTable).where(eq(ExternalMcpConnectionAccessGrantTable.organizationId, organizationId))
         await tx.delete(PluginMcpRequirementBindingTable).where(eq(PluginMcpRequirementBindingTable.organizationId, organizationId))
         await tx.delete(ExternalMcpConnectionTable).where(eq(ExternalMcpConnectionTable.organizationId, organizationId))

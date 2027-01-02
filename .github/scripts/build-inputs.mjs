@@ -24,11 +24,9 @@ const CONTRACT_SCRIPTS = [
   "scripts/den-contract*.mjs", "scripts/api-lint.mjs", "scripts/features-sync.mjs",
   "scripts/tests/den-contract*.test.mjs", ".spectral.yaml", ".spectral-baseline.json",
 ];
-// app-smoke, the journey the packaged desktop smoke boots, and the evals files
-// it imports by relative path (packages it imports are under evals/packages).
-// build-inputs.test.mjs recomputes this import closure.
 export const APP_SMOKE = [
-  "evals/core/app-smoke.e2e.test.ts", "evals/worlds/chat-continuity.ts", "evals/worlds/chat.ts",
+  "evals/core/enterprise-first-launch-activation.e2e.test.ts", "evals/worlds/enterprise-first-launch-activation.ts",
+  "evals/worlds/packaged-first-launch.ts", "evals/core/app-smoke.e2e.test.ts", "evals/worlds/chat-continuity.ts", "evals/worlds/chat.ts",
   "evals/worlds/desktop-policies.ts", "evals/worlds/first-run.ts", "evals/worlds/library.ts",
   "evals/worlds/openwork-server-cli.ts", "evals/worlds/sessionless-transition.ts", "evals/worlds/signed-in-app-web.ts",
 ];
@@ -117,26 +115,27 @@ export function buildInputPatterns(target, options = {}) {
   const api = () => [...closure("@openwork-ee/den-api"), WORKSPACE_BUILD, "apps/desktop/package.json"];
   const inference = () => [...closure("@openwork-ee/gateway"), WORKSPACE_BUILD];
   const workbot = () => closure("@openwork-ee/workbot");
+  const sandbox = ["apps/server/src/mcp-app-sandbox.ts", "apps/server/src/mcp-loopback.ts"];
   const client = () => [
     ...closure("@openwork-ee/den-gateway", "@openwork/app"), WORKSPACE_BUILD,
-    "packages/free-auto/**", "apps/server/src/mcp-app-sandbox.ts",
+    "packages/free-auto/**", ...sandbox,
     ...copies("packaging/docker/Dockerfile.den-gateway"),
   ];
   const desktop = () => [
     ...closure("@openwork/desktop", "@openwork/app", "openwork-server"),
-    "packages/opencode-plugin/**", "constants.json", WORKSPACE_BUILD, ...EMBEDDED_DOCS,
+    "packages/opencode-plugin/**", "packages/module-host/source/release.mjs", "constants.json", WORKSPACE_BUILD, ...EMBEDDED_DOCS,
     "scripts/release/**", ".github/actions/windows-signing/**",
     ".github/workflows/alpha-macos-aarch64.yml", ".github/workflows/build-electron-desktop.yml",
   ];
   const runner = () => [
     ...closure("@openwork-ee/headless-runner"),
     "ee/apps/den-worker-runtime/scripts/cloud-desktop.sh",
-    ".github/workflows/celld-runner-deploy.yml",
+    ".github/workflows/workerd-runner-deploy.yml",
   ];
-  // The Worker Den keeps artifact data in. It is deployed to its own celld fleet and is in no image or installer.
+  // The Worker Den keeps artifact data in. It is deployed to its own workerd fleet and is in no image or installer.
   const artifactStorage = () => [
     ...closure("@openwork-ee/artifact-storage-cell"),
-    ".github/workflows/celld-artifact-storage-deploy.yml",
+    ".github/workflows/workerd-artifact-deploy.yml",
   ];
   const contract = () => [
     ...api(), ...closure("@openwork/sdk"), ...CONTRACT_SCRIPTS,
@@ -175,7 +174,11 @@ export function buildInputPatterns(target, options = {}) {
       ...api(), ...closure("@openwork-ee/headless-runner"), ...closure("@openwork-ee/gateway"), "evals/packages/labs/**", "evals/packages/open-workplace/**",
       "packaging/helm/openwork-ee/values.schema.json",
       "packaging/docker/docker-compose.web-local.yml", "packaging/docker/docker-compose.ci-mysql.yml",
-      ...closure("openwork-server"),
+      "examples/declarative-org/sandbox-link.config.json",
+      "examples/modules/remote-worker/server.mjs", "examples/modules/remote-worker/openwork.json",
+      "examples/modules/studio/openwork.json",
+      "packages/docs/self-host/export-import-configuration.mdx",
+      ...closure("openwork-server", "@openwork/cli"),
       ".spectral.yaml", ".spectral-baseline.json", "scripts/api-lint.mjs",
       CI_WORKFLOW, ".github/workflows/quick-check.yml", ".github/scripts/classify-ci-changes.mjs", ".github/actions/setup-tests/**",
     ]; break;
@@ -190,7 +193,7 @@ export function buildInputPatterns(target, options = {}) {
     // builds its app from the repository root with the root .vercelignore.
     case "vercel-den-web": patterns = [...closure("@openwork-ee/den-web"), ".vercelignore"]; break;
     case "vercel-app": patterns = [
-      ...closure("@openwork/app"), "apps/server/src/mcp-app-sandbox.ts", "apps/desktop/package.json", ".vercelignore",
+      ...closure("@openwork/app"), ...sandbox, "apps/desktop/package.json", ".vercelignore",
     ]; break;
     // The landing build command also builds packages/email, which it does not declare.
     case "vercel-landing": patterns = [...closure("@openwork-ee/landing", "@openwork/email"), ".vercelignore"]; break;
@@ -199,7 +202,7 @@ export function buildInputPatterns(target, options = {}) {
       ".vercelignore", ".github/workflows/review-app-deploy.yml",
     ]; break;
     case "helm": patterns = [
-      "packaging/**", ".devcontainer/**", "scripts/tests/node-runtime-baseline.test.mjs",
+      "packaging/**", ".devcontainer/**", "scripts/tests/node-runtime-baseline.test.mjs", "scripts/helm-handoff/**",
       // The published chart lists every feature key, written at packaging time.
       "packages/features/**", "scripts/features-sync.mjs",
       "apps/server/package.json", "apps/desktop/package.json", EE_WORKFLOW, EE_SELECTION,

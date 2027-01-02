@@ -4,6 +4,14 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./personal-provider-test": {
+      "types": {
+        "openwork-build": "./dist/types/src/personal-provider-test.d.ts",
+        "default": "./src/personal-provider-test.ts"
+      },
+      "development": "./src/personal-provider-test.ts",
+      "default": "./src/personal-provider-test.ts"
+    },
     "./connector-brand": {
       "types": {
         "openwork-build": "./dist/types/src/connector-brand.d.ts",
@@ -106,6 +114,78 @@
       "development": "./src/openwork-affordance.ts",
       "default": "./src/openwork-affordance.ts"
     },
+    "./model-behavior": {
+      "types": {
+        "openwork-build": "./dist/types/src/model-behavior.d.ts",
+        "default": "./src/model-behavior.ts"
+      },
+      "development": "./src/model-behavior.ts",
+      "default": "./src/model-behavior.ts"
+    },
+    "./extension-workspace": {
+      "types": {
+        "openwork-build": "./dist/types/src/extension-workspace.d.ts",
+        "default": "./src/extension-workspace.ts"
+      },
+      "development": "./src/extension-workspace.ts",
+      "default": "./src/extension-workspace.ts"
+    },
+    "./workspace-realtime": {
+      "types": {
+        "openwork-build": "./dist/types/src/workspace-realtime.d.ts",
+        "default": "./src/workspace-realtime.ts"
+      },
+      "development": "./src/workspace-realtime.ts",
+      "default": "./src/workspace-realtime.ts"
+    },
+    "./resource-access": {
+      "types": {
+        "openwork-build": "./dist/types/src/resource-access.d.ts",
+        "default": "./src/resource-access.ts"
+      },
+      "development": "./src/resource-access.ts",
+      "default": "./src/resource-access.ts"
+    },
+    "./workspace-formats": {
+      "types": {
+        "openwork-build": "./dist/types/src/workspace-formats.d.ts",
+        "default": "./src/workspace-formats.ts"
+      },
+      "development": "./src/workspace-formats.ts",
+      "default": "./src/workspace-formats.ts"
+    },
+    "./extensions": {
+      "types": {
+        "openwork-build": "./dist/types/src/extensions.d.ts",
+        "default": "./src/extensions.ts"
+      },
+      "development": "./src/extensions.ts",
+      "default": "./src/extensions.ts"
+    },
+    "./modules": {
+      "types": {
+        "openwork-build": "./dist/types/src/modules.d.ts",
+        "default": "./src/modules.ts"
+      },
+      "development": "./src/modules.ts",
+      "default": "./src/modules.ts"
+    },
+    "./plugin-agents": {
+      "types": {
+        "openwork-build": "./dist/types/src/plugin-agents.d.ts",
+        "default": "./src/plugin-agents.ts"
+      },
+      "development": "./src/plugin-agents.ts",
+      "default": "./src/plugin-agents.ts"
+    },
+    "./openwork-agent-guidance": {
+      "types": {
+        "openwork-build": "./dist/types/src/openwork-agent-guidance.d.ts",
+        "default": "./src/openwork-agent-guidance.ts"
+      },
+      "development": "./src/openwork-agent-guidance.ts",
+      "default": "./src/openwork-agent-guidance.ts"
+    },
     "./openwork-context": {
       "types": {
         "openwork-build": "./dist/types/src/openwork-context.d.ts",
@@ -145,6 +225,30 @@
       },
       "development": "./src/automation-schedule.ts",
       "default": "./src/automation-schedule.ts"
+    },
+    "./automation-run-card": {
+      "types": {
+        "openwork-build": "./dist/types/src/automation-run-card.d.ts",
+        "default": "./src/automation-run-card.ts"
+      },
+      "development": "./src/automation-run-card.ts",
+      "default": "./src/automation-run-card.ts"
+    },
+    "./automation-run-text": {
+      "types": {
+        "openwork-build": "./dist/types/src/automation-run-text.d.ts",
+        "default": "./src/automation-run-text.ts"
+      },
+      "development": "./src/automation-run-text.ts",
+      "default": "./src/automation-run-text.ts"
+    },
+    "./automation-run-groups": {
+      "types": {
+        "openwork-build": "./dist/types/src/automation-run-groups.d.ts",
+        "default": "./src/automation-run-groups.ts"
+      },
+      "development": "./src/automation-run-groups.ts",
+      "default": "./src/automation-run-groups.ts"
     },
     "./workflows": {
       "types": {
@@ -230,6 +334,14 @@
       "development": "./src/den/desktop-policies.ts",
       "default": "./src/den/desktop-policies.ts"
     },
+    "./computer-picker": {
+      "types": {
+        "openwork-build": "./dist/types/src/computer-picker.d.ts",
+        "default": "./src/computer-picker.ts"
+      },
+      "development": "./src/computer-picker.ts",
+      "default": "./src/computer-picker.ts"
+    },
     "./computer-sharing": {
       "types": {
         "openwork-build": "./dist/types/src/computer-sharing.d.ts",
@@ -286,6 +398,14 @@
       "development": "./src/den/remote-sessions.ts",
       "default": "./src/den/remote-sessions.ts"
     },
+    "./den/web-history": {
+      "types": {
+        "openwork-build": "./dist/types/src/den/web-history.d.ts",
+        "default": "./src/den/web-history.ts"
+      },
+      "development": "./src/den/web-history.ts",
+      "default": "./src/den/web-history.ts"
+    },
     "./den/managed-models-policy": {
       "types": {
         "openwork-build": "./dist/types/src/den/managed-models-policy.d.ts",
@@ -326,6 +446,14 @@
       "development": "./src/den/gateway.ts",
       "default": "./dist/den/gateway.js"
     },
+    "./den/gateway-model-errors": {
+      "types": {
+        "openwork-build": "./dist/types/src/den/gateway-model-errors.d.ts",
+        "default": "./src/den/gateway-model-errors.ts"
+      },
+      "development": "./src/den/gateway-model-errors.ts",
+      "default": "./src/den/gateway-model-errors.ts"
+    },
     "./den/gateway-litellm-sign-in": {
       "types": {
         "openwork-build": "./dist/types/src/den/gateway-litellm-sign-in.d.ts",
@@ -359,6 +487,16 @@
       },
       "development": "./src/den/gateway-usage.ts",
       "default": "./src/den/gateway-usage.ts"
+    },
+    "./den/media-capabilities": {
+      "types": {
+        "openwork-build": "./dist/types/src/den/media-capabilities.d.ts",
+        "default": "./src/den/media-capabilities.ts"
+      },
+      "development": "./src/den/media-capabilities.ts",
+      "bun": "./src/den/media-capabilities.ts",
+      "browser": "./src/den/media-capabilities.ts",
+      "default": "./dist/den/media-capabilities.js"
     },
     "./den/inference": {
       "types": {
@@ -436,6 +574,14 @@
       "development": "./src/den/workbot-settings.ts",
       "default": "./src/den/workbot-settings.ts"
     },
+    "./den/connector-access-requests": {
+      "types": {
+        "openwork-build": "./dist/types/src/den/connector-access-requests.d.ts",
+        "default": "./src/den/connector-access-requests.ts"
+      },
+      "development": "./src/den/connector-access-requests.ts",
+      "default": "./src/den/connector-access-requests.ts"
+    },
     "./den/mcp-registration": {
       "types": {
         "openwork-build": "./dist/types/src/den/mcp-registration.d.ts",
@@ -460,6 +606,14 @@
       "development": "./src/den/tool-permissions.ts",
       "default": "./src/den/tool-permissions.ts"
     },
+    "./den/record-permissions": {
+      "types": {
+        "openwork-build": "./dist/types/src/den/record-permissions.d.ts",
+        "default": "./src/den/record-permissions.ts"
+      },
+      "development": "./src/den/record-permissions.ts",
+      "default": "./src/den/record-permissions.ts"
+    },
     "./den/workbot-proactive": {
       "types": {
         "openwork-build": "./dist/types/src/den/workbot-proactive.d.ts",
@@ -475,6 +629,22 @@
       },
       "development": "./src/den/default-model.ts",
       "default": "./src/den/default-model.ts"
+    },
+    "./den/model-preferences": {
+      "types": {
+        "openwork-build": "./dist/types/src/den/model-preferences.d.ts",
+        "default": "./src/den/model-preferences.ts"
+      },
+      "development": "./src/den/model-preferences.ts",
+      "default": "./src/den/model-preferences.ts"
+    },
+    "./den/sandbox-link": {
+      "types": {
+        "openwork-build": "./dist/types/src/den/sandbox-link.d.ts",
+        "default": "./src/den/sandbox-link.ts"
+      },
+      "development": "./src/den/sandbox-link.ts",
+      "default": "./src/den/sandbox-link.ts"
     },
     "./den/workbot-team-settings": {
       "types": {
@@ -607,6 +777,15 @@
       "development": "./src/den/agent-permissions.ts",
       "bun": "./src/den/agent-permissions.ts",
       "default": "./dist/den/agent-permissions.js"
+    },
+    "./den/private-value-layers": {
+      "types": {
+        "openwork-build": "./dist/types/src/den/private-value-layers.d.ts",
+        "default": "./src/den/private-value-layers.ts"
+      },
+      "development": "./src/den/private-value-layers.ts",
+      "bun": "./src/den/private-value-layers.ts",
+      "default": "./dist/den/private-value-layers.js"
     },
     "./den/service-health": {
       "types": {
@@ -779,6 +958,14 @@
       },
       "development": "./src/den/cloud-coding.ts",
       "default": "./src/den/cloud-coding.ts"
+    },
+    "./den/password-policy": {
+      "types": {
+        "openwork-build": "./dist/types/src/den/password-policy.d.ts",
+        "default": "./src/den/password-policy.ts"
+      },
+      "development": "./src/den/password-policy.ts",
+      "default": "./src/den/password-policy.ts"
     }
   },
   "files": [

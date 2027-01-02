@@ -1,3 +1,5 @@
+import { getVerifiedDenIdentity } from "@/react-app/kernel/den-auth-context";
+import { setPreferences, permissionKey } from "@/react-app/kernel/mcp-app-media";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { featureAnalytics } from "@/app/lib/analytics";
 
@@ -15,6 +17,12 @@ import { connectionNeedsReconnect, isNativeProviderConnectionId } from "./native
 import { openMemberApiKeyDialog } from "./member-api-key-dialog";
 
 const CONNECT_POLL_INTERVAL_MS = 2_000;
+const connectionsAddedEvent = "openwork-org-connections-added";
+
+export function announceAddedConnections() {
+  window.dispatchEvent(new Event(connectionsAddedEvent));
+}
+
 const CONNECT_TIMEOUT_MS = 90_000;
 
 export type OrgMcpConnectFailure =
@@ -48,6 +56,8 @@ async function disconnectMemberAccount(
   orgId: string,
   connection: Pick<DenExternalMcpConnection, "id" | "nativeProviderKey">,
 ): Promise<void> {
+  const identity = getVerifiedDenIdentity();
+  if (identity?.organizationId === orgId) setPreferences(permissionKey(identity, connection.id), {});
   if (isNativeProviderConnectionId(connection.id, connection.nativeProviderKey)) {
     await client.disconnectOauthProviderAccount(orgId, connection.id);
     return;
@@ -55,8 +65,15 @@ async function disconnectMemberAccount(
   await client.disconnectMyMcpConnectionAccount(orgId, connection.id);
 }
 
+export type OrgMcpConnectionReady = {
+  isCurrent: () => boolean;
+  complete: (connection: DenExternalMcpConnection) => void;
+};
+
 export type OrgMcpConnectOptions = {
   forceFreshAuthorization?: boolean;
+  onReady?: OrgMcpConnectionReady | null;
+  verifyOnly?: boolean;
 };
 
 export type OrgMcpConnectFailureDetail = ConnectionSignInProblem & { connectionId: string };
@@ -188,6 +205,7 @@ export function useOrgMcpConnections() {
         || (expectedScope && !isActionScopeCurrent(expectedScope))
       ) return;
       setConnections(result);
+      return result;
     } catch (fetchError) {
       if (
         refreshRunRef.current !== run
@@ -206,6 +224,7 @@ export function useOrgMcpConnections() {
   }, [isActionScopeCurrent, setConnections]);
 
   const connect = useCallback(async (connectionId: string, options?: OrgMcpConnectOptions) => {
+    if (options?.onReady && !options.onReady.isCurrent()) return;
     const settings = readDenSettings();
     const token = settings.authToken?.trim() ?? "";
     const orgId = settings.activeOrgId?.trim() ?? "";
@@ -215,38 +234,73 @@ export function useOrgMcpConnections() {
     }
 
     const previous = connectionsRef.current.find((entry) => entry.id === connectionId);
-    const previousConnectedAt = previous?.connectedAt ?? null;
-    const attempt = { startedAt: Date.now(), previousCheckedAt: previous?.readiness?.checkedAt ?? null };
-
-    if (previous?.authType === "apikey" && previous.credentialMode === "per_member") {
-      const saved = await openMemberApiKeyDialog(connectionId, { connectionName: previous.name, replacing: previous.connectedForMe === true });
-      if (saved) featureAnalytics.connectionSignInSucceeded({ connector_kind: "custom" });
-      await refresh();
-      return;
-    }
-
     stopPolling();
     const pollScope: OrgMcpPollScope = {
       generation: pollGenerationRef.current,
       organizationId: orgId,
     };
+    const reportReady = (connection: DenExternalMcpConnection | undefined) => {
+      if (!connection || !options?.onReady) return;
+      const current = readDenSettings();
+      if (current.baseUrl !== settings.baseUrl || current.authToken?.trim() !== token || current.activeOrgId?.trim() !== orgId) return;
+      options.onReady.complete(connection);
+    };
+
+    if (options?.verifyOnly) {
+      setConnectingId(null);
+      try {
+        const client = createDenClient({ baseUrl: settings.baseUrl, token });
+        const list = () => client.listMcpConnections(orgId, "usable");
+        let match = (await list()).find(entry => entry.id === connectionId);
+        if (!match || !isActionScopeCurrent(pollScope) || !options.onReady?.isCurrent()) return;
+        if (match.readiness?.status !== "ready") {
+          await client.checkMcpConnection(orgId, connectionId);
+          if (!isActionScopeCurrent(pollScope)) return;
+          match = (await list()).find(entry => entry.id === connectionId);
+        }
+        if (isActionScopeCurrent(pollScope) && match?.readiness?.status === "ready") reportReady(match);
+      } catch {
+      }
+      return;
+    }
+
+    if (previous?.authType === "apikey" && previous.credentialMode === "per_member") {
+      setConnectingId(null);
+      const saved = await openMemberApiKeyDialog(connectionId, { connectionName: previous.name, replacing: previous.connectedForMe === true });
+      if (!isActionScopeCurrent(pollScope)) return;
+      if (saved) featureAnalytics.connectionSignInSucceeded({ connector_kind: "custom" });
+      const refreshed = await refresh(pollScope);
+      if (saved && isActionScopeCurrent(pollScope)) reportReady(refreshed?.find(entry => entry.id === connectionId));
+      return;
+    }
+
     setDisconnectingId(null);
     setConnectingId(connectionId);
     setError(null);
     setConnectFailure(null);
     try {
       const client = createDenClient({ baseUrl: settings.baseUrl, token });
-      if (options?.forceFreshAuthorization === true && previous?.connectedForMe) {
-        await disconnectMemberAccount(client, orgId, previous);
+      const baseline = (await client.listMcpConnections(orgId, "usable")).find((entry) => entry.id === connectionId);
+      if (!isActionScopeCurrent(pollScope) || (options?.onReady && !options.onReady.isCurrent())) {
+        if (isActionScopeCurrent(pollScope)) setConnectingId(null);
+        return;
+      }
+      const previousConnectedAt = baseline?.connectedAt ?? null;
+      const attempt = { startedAt: Date.now(), previousCheckedAt: baseline?.readiness?.checkedAt ?? null };
+      const legacyReconnect = options?.forceFreshAuthorization === true
+        && baseline?.credentialMode === "per_member" && baseline.connectedForMe && baseline.reauthorizeSupported !== true;
+      if (legacyReconnect) {
+        await disconnectMemberAccount(client, orgId, baseline);
         if (!isActionScopeCurrent(pollScope)) return;
       }
       const result = await client.startMcpConnectionConnect(orgId, connectionId);
       if (!isActionScopeCurrent(pollScope)) return;
       if (result.status === "connected") {
-        if (!previous?.connectedForMe || options?.forceFreshAuthorization) featureAnalytics.connectionSignInSucceeded({ connector_kind: "custom" });
-        await refresh(pollScope);
+        if (!baseline?.connectedForMe) featureAnalytics.connectionSignInSucceeded({ connector_kind: "custom" });
+        const refreshed = await refresh(pollScope);
         if (!isActionScopeCurrent(pollScope)) return;
         setConnectingId(null);
+        reportReady(refreshed?.find(entry => entry.id === connectionId));
         return;
       }
       if (!result.authorizeUrl) {
@@ -255,6 +309,10 @@ export function useOrgMcpConnections() {
         return;
       }
 
+      if (options?.onReady && !options.onReady.isCurrent()) {
+        setConnectingId(null);
+        return;
+      }
       await openAuthorizationUrl(result.authorizeUrl);
 
       if (!isActionScopeCurrent(pollScope)) return;
@@ -297,6 +355,7 @@ export function useOrgMcpConnections() {
             featureAnalytics.connectionSignInSucceeded({ connector_kind: "custom" });
             stopPolling();
             setConnectingId(null);
+            reportReady(match);
           } else if (outcome.kind === "failed") {
             featureAnalytics.connectionSignInFailed({ connector_kind: "custom" });
             stopPolling();
@@ -357,11 +416,14 @@ export function useOrgMcpConnections() {
       setConnectFailure(null);
       void refresh();
     };
+    const handleAdded = () => { void refresh(); };
     window.addEventListener(denSettingsChangedEvent, handleSettingsChanged);
+    window.addEventListener(connectionsAddedEvent, handleAdded);
     return () => {
       refreshRunRef.current += 1;
       stopPolling();
       window.removeEventListener(denSettingsChangedEvent, handleSettingsChanged);
+      window.removeEventListener(connectionsAddedEvent, handleAdded);
     };
   }, [refresh, setConnections, stopPolling]);
 

@@ -1,4 +1,6 @@
-import { captureAnalyticsEvent, captureOnboardingEvent, isAnalyticsEnabled, taskRunQuality } from "@/app/lib/analytics";
+import { AttachmentUploadError } from "./attachment-upload-error";
+import { captureTaskTurnEvent, captureOnboardingOutput, isAnalyticsEnabled, taskRunQuality } from "@/app/lib/analytics";
+import { rememberCompletedTurn } from "./task-outcome-feedback";
 import { createPromptMessageID, isPromptAdmissionUnknown } from "@/app/lib/opencode";
 import type { ComposerDraft, ModelRef } from "@/app/types";
 import { createTaskTurnTracker, toolCallOutcomes, type TaskTurnOrigin } from "@openwork/product-analytics";
@@ -9,7 +11,9 @@ export const taskTurns = createTaskTurnTracker({
   quality: taskRunQuality,
   storage: () => typeof window === "undefined" ? undefined : window.localStorage,
   persistEnabled: isAnalyticsEnabled,
-  capture: captureAnalyticsEvent,
+  capture: captureTaskTurnEvent,
+  onOutput: captureOnboardingOutput,
+  onCompleted: rememberCompletedTurn,
 });
 
 export function taskTurnScope(baseUrl: string, sessionId: string) {
@@ -44,7 +48,7 @@ export function observeTaskTurnSnapshot(baseUrl: string, snapshot: Pick<Openwork
       const text = part.type === "text" && !part.synthetic && !part.ignored && Boolean(part.text.trim());
       const visible = text || part.type === "tool" || part.type === "file" || part.type === "agent"
         || (part.type === "reasoning" && Boolean(part.text.trim()));
-      if (visible && taskTurns.output(scope, info.id, text)) captureOnboardingEvent("onboarding_reply_received");
+      if (visible) taskTurns.output(scope, info.id, text);
     }
     lastReply.set(info.parentID, message);
   }
@@ -63,6 +67,16 @@ export function observeTaskTurnSnapshot(baseUrl: string, snapshot: Pick<Openwork
   }
 }
 
+export type SendPreparation = {
+  readonly startedAt: number;
+  step: "session" | "model" | "command" | "access" | "history" | "interruption" | "workspace"
+    | "engine" | "group" | "edit_abort" | "edit_revert" | "draft" | "system_context" | "binding";
+};
+
+export function startSendPreparation(): SendPreparation {
+  return { startedAt: Date.now(), step: "session" };
+}
+
 export function trackTaskTurn(input: {
   baseUrl: string;
   sessionId: string;
@@ -70,20 +84,31 @@ export function trackTaskTurn(input: {
   origin: TaskTurnOrigin;
   model?: ModelRef | null;
   workspaceType?: string;
+  preparation?: SendPreparation;
   textLength: number;
 }) {
-  const { draft } = input;
+  const { draft, preparation } = input;
+  const workspaceType = input.workspaceType === "local" || input.workspaceType === "remote" || input.workspaceType === "cloud"
+    ? input.workspaceType : "unknown";
   const model = input.model ? { providerId: input.model.providerID, modelId: input.model.modelID } : undefined;
   const turnId = taskTurns.start(taskTurnScope(input.baseUrl, input.sessionId), draft.messageId ?? createPromptMessageID(), input.origin, model, {
     mode: draft.mode ?? "prompt",
     is_command: Boolean(draft.command),
     attachment_count: draft.attachments.length,
     text_length: input.textLength,
-    workspace_type: input.workspaceType ?? "unknown",
-  });
+    workspace_type: workspaceType,
+  }, preparation?.startedAt);
+  let requested = false;
+  let rejection: { error: unknown; status: number } | undefined;
   return {
-    async send<T extends { error?: unknown } | void>(send: () => Promise<T>) {
+    turnId,
+    async send<T extends { error?: unknown; response?: Response } | void>(send: () => Promise<T>) {
+      requested = true;
+      taskTurns.dispatch(turnId);
       const result = await send();
+      if (result?.response && !result.response.ok && !isPromptAdmissionUnknown(result.error)) {
+        rejection = { error: result.error, status: result.response.status };
+      }
       if (!result?.error) {
         taskTurns.accept(turnId);
         if (draft.mode === "shell") taskTurns.completeTurn(turnId);
@@ -91,14 +116,36 @@ export function trackTaskTurn(input: {
       return result;
     },
     reject(error: unknown, kind?: OpencodeSessionErrorKind, selected?: ModelRef) {
-      if (isPromptAdmissionUnknown(error)) return;
-      let structured = error;
-      if (error instanceof Error) {
-        try { structured = JSON.parse(error.message); } catch {}
+      if (isPromptAdmissionUnknown(error)) {
+        taskTurns.admissionUnknown(turnId, error.timedOut);
+        return;
       }
+      if (!requested && error instanceof AttachmentUploadError) {
+        const status = error.status;
+        taskTurns.reject(turnId, "preparation", {
+          reason: "attachment_upload_failed", preparation_step: "attachment_upload", workspace_type: workspaceType,
+          http_status: status && Number.isInteger(status) && status >= 400 && status <= 599 ? status : null,
+        });
+        return;
+      }
+      let structured = rejection?.error ?? error;
+      if (error instanceof Error) {
+        try { structured = rejection?.error ?? JSON.parse(error.message); } catch {}
+      }
+      const status = rejection?.status ?? (error instanceof Error && "status" in error ? error.status : undefined);
+      if (typeof status === "number") structured = { ...(typeof structured === "object" && structured !== null ? structured : { message: String(structured) }),
+        status };
       const presentation = presentOpencodeSessionError(structured);
-      taskTurns.reject(turnId, taskRunErrorAnalytics(structured, kind ? { ...presentation, kind } : presentation,
-        selected ? { providerId: selected.providerID, modelId: selected.modelID } : model, model));
+      const details = taskRunErrorAnalytics(structured, kind ? { ...presentation, kind } : presentation,
+        selected ? { providerId: selected.providerID, modelId: selected.modelID } : model, model);
+      if (!requested) {
+        taskTurns.reject(turnId, "preparation", { ...details, preparation_step: preparation?.step ?? "unknown", workspace_type: workspaceType });
+        return;
+      }
+      const classifiedStage = details.reason === "provider_timeout" || (error instanceof Error && error.name === "TimeoutError") ? "timeout"
+        : details.http_status !== null && (details.http_status < 500 || details.http_status === 501)
+          ? "explicit_rejection" : "unknown";
+      taskTurns.reject(turnId, classifiedStage, details);
     },
     cancel() { taskTurns.cancelPending(turnId); },
   };

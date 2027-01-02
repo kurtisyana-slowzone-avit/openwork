@@ -126,6 +126,14 @@
       "development": "./src/organization-features.ts",
       "default": "./dist/organization-features.js"
     },
+    "./persistent-approval": {
+      "types": {
+        "openwork-build": "./dist/types/src/persistent-approval.d.ts",
+        "default": "./src/persistent-approval.ts"
+      },
+      "development": "./src/persistent-approval.ts",
+      "default": "./dist/persistent-approval.js"
+    },
     "./audit-log": {
       "types": {
         "openwork-build": "./dist/types/src/audit-log.d.ts",
@@ -188,7 +196,7 @@
     "@openwork/types": "workspace:*",
     "@planetscale/database": "^1.19.0",
     "drizzle-orm": "^0.45.2",
-    "mysql2": "^3.23.1",
+    "mysql2": "~3.25.0",
     "undici": "7.30.1"
   },
   "devDependencies": {

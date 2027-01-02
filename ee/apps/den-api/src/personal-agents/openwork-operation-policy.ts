@@ -21,6 +21,7 @@ const PERSONAL_AGENT_MUTATION_POLICY = new Map<string, MutationPolicy>([
   ["connector-targets", "allow"],
   ["connectors", "allow"],
   ["desktop-policies", "allow"],
+  ["drive/access", "allow"],
   ["inference-providers", { refusal: "An agent cannot change your organization's AI Gateway providers or model access." }],
   ["invitations", "allow"],
   ["llm-providers", { refusal: "An agent cannot change your organization's LLM providers or model access." }],
@@ -46,6 +47,7 @@ const PERSONAL_AGENT_MUTATION_POLICY = new Map<string, MutationPolicy>([
   ["orgs", "allow"],
   ["personal-agents", "self"],
   ["plugins", "allow"],
+  ["record-permissions", { refusal: "An agent cannot change permissions. It can ask its owner with a change request." }],
   ["shared-automations", { refusal: AUTOMATION_REFUSAL }],
   ["teams", "allow"],
   ["workers", "allow"],
@@ -55,7 +57,7 @@ const PERSONAL_AGENT_MUTATION_POLICY = new Map<string, MutationPolicy>([
 export function personalAgentMutationPolicy(path: string): MutationPolicy | undefined {
   const [, version, family, resource] = path.split("/")
   if (version !== "v1" || !family) return undefined
-  const domain = resource && (family === "org" || family === "me" || family === "capabilities") ? `${family}/${resource}` : family
+  const domain = resource && (family === "org" || family === "me" || family === "capabilities" || family === "drive") ? `${family}/${resource}` : family
   return PERSONAL_AGENT_MUTATION_POLICY.get(domain)
 }
 const SECRET_USE_PATHS = new Set(["/v1/org/my-secrets", "/v1/org/secrets/{secretId}/http-request"])

@@ -1,7 +1,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { GatewayAccessGrantWrite, GatewayCredentialSet, GatewayModelGroup } from "@openwork/types/den/gateway";
-import { asInferenceProvider, bedrockGuardrailPatch, filterSupportedGatewayCatalogModels, readSavedGatewayResourceId, syncInferenceProviderMatrix, type GatewayResourceWrite } from "./inference-provider-request";
+import { parseInferenceProviderSecret } from "@openwork/types/den/inference";
+import { asInferenceProvider, bedrockGuardrailPatch, readIssuedAwsExternalId,
+  buildInferenceProviderRequestBody, filterSupportedGatewayCatalogModels, readSavedGatewayResourceId, replacementKeyRequest, syncInferenceProviderMatrix, type GatewayResourceWrite } from "./inference-provider-request";
+
+test("replacing a key sends only the credential, even if the provider form has other edits", () => {
+  const form = { name: "Renamed", status: "active", allMembers: true, modelIds: [], credentialMode: "org",
+    credential: { kind: "api_key" as const, secret: "  fixture-key  " } };
+  assert.deepEqual(replacementKeyRequest(form), {
+    resource: "credential-sets", body: { credential: { kind: "api_key", secret: "fixture-key" } },
+  });
+  assert.throws(() => replacementKeyRequest({ credential: { kind: "api_key", secret: "  " } }));
+});
 
 test("guardrail edits send paired values, explicit clears, and no settings while disabled or unchanged", () => {
   const saved = { guardrailIdentifier: "fixture123", guardrailVersion: "1" };
@@ -180,4 +191,19 @@ test("the LiteLLM sign-in check reaches the setup checklist, and an unreadable o
   assert.deepEqual(provider({ ...litellm, signInCheck })?.litellm?.signInCheck, signInCheck);
   assert.equal(provider({ ...litellm, signInCheck: { ...signInCheck, outcome: "something_new" } })?.litellm?.signInCheck, null);
   assert.equal(provider(litellm)?.litellm?.signInCheck, undefined);
+});
+
+test("a cross-account role saves the provider's own external ID with the role ARN", () => {
+  const externalId = `owx_${"a".repeat(32)}`;
+  assert.equal(readIssuedAwsExternalId({ externalId }), externalId);
+  assert.equal(readIssuedAwsExternalId({ externalId: "chosen-by-hand" }), null);
+  const body = buildInferenceProviderRequestBody({
+    name: "Bedrock", providerId: "amazon-bedrock", modelIds: [], credentialMode: "org", status: "active", settings: { region: "us-east-1" },
+    envNames: [], apiKey: "", apiKeyValues: {}, serviceAccountJson: "", oauthClientId: "", oauthClientSecret: "",
+    access: { allMembers: true, memberIds: [], teamIds: [] },
+    federation: { kind: "aws_assume_role", target: " arn:aws:iam::123456789012:role/BedrockInference ", externalId },
+  });
+  assert.equal(body.credential?.kind, "aws_assume_role");
+  assert.deepEqual(parseInferenceProviderSecret("aws_assume_role", body.credential?.secret ?? ""), { kind: "aws_assume_role", roleArn: "arn:aws:iam::123456789012:role/BedrockInference", externalId });
+  assert.throws(() => parseInferenceProviderSecret("aws_assume_role", JSON.stringify({ roleArn: "arn:aws:iam::123456789012:role/BedrockInference" })));
 });

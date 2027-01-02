@@ -1,6 +1,8 @@
 "use client";
 
 import { useId, useState, type ReactNode } from "react";
+import { PublicPart } from "@openwork/ui/modules";
+import { ToolActivityHistory } from "./tool-activity-history";
 import { ChevronRight, Clock } from "lucide-react";
 import {
   formatGatewayMoney,
@@ -27,6 +29,7 @@ import { DenPageHeader } from "../../../_components/ui/page-header";
 import { DenSkeleton } from "../../../_components/ui/skeleton";
 import { DenTextarea } from "../../../_components/ui/textarea";
 import { useOrgDashboard } from "../../_providers/org-dashboard-provider";
+import { ExternalBudgetRows, GatewayCostGuide } from "../../_components/gateway-usage-section";
 import { GatewayUsageCoverageNotice } from "../../_components/gateway-usage-coverage-notice";
 import { ModelMark, ShareBar } from "../../_components/gateway-spend-breakdown";
 import { StackedDailyChart } from "../analytics/stacked-daily-chart";
@@ -37,28 +40,36 @@ import { useAskForMoreUsage, useMyGatewayLimits, useMyGatewayUsage } from "./my-
 const MUTED = "text-[color:var(--dls-text-secondary)]";
 const INK = "text-[color:var(--dls-text-primary)]";
 const ROW = "border-b border-[var(--den-list-line)] last:border-b-0";
-const COSTS_DOCS = "https://openworklabs.com/docs/ai-gateway/token-costs";
 
 export function MyUsageScreen() {
   const { orgId, orgContext } = useOrgDashboard();
-  if (!orgId || !orgContext) return <div className={`${DASHBOARD_PAGE_CLASS} grid gap-4`} role="status" aria-label="Loading your usage"><DenSkeleton className="h-6 w-32" /><DenSkeleton className="h-24 w-full" /></div>;
-  return <MyUsage key={orgId} orgId={orgId} />;
+  if (!orgId || !orgContext) return <PublicPart path="dashboard.usage.personal.loading" value={{ label: "Loading your usage" }}>
+    {({ label }) => <div className={`${DASHBOARD_PAGE_CLASS} grid gap-4`} role="status" aria-label={label}>
+      <DenSkeleton className="h-6 w-32" /><DenSkeleton className="h-24 w-full" />
+    </div>}
+  </PublicPart>;
+  const memberId = orgContext.organization.id === orgId && orgContext.deploymentCapabilities.deployment === "cloud"
+    ? orgContext.currentMember.id : null;
+  return <MyUsage key={orgId} orgId={orgId} toolActivityMemberId={memberId} />;
 }
 
-function MyUsage({ orgId }: { orgId: string }) {
+function MyUsage({ orgId, toolActivityMemberId }: { orgId: string; toolActivityMemberId: string | null }) {
   const usage = useMyGatewayUsage(orgId);
   const period = usage.data ? `Past ${usage.data.usage.days} days, UTC (${usage.data.usage.from} to ${usage.data.usage.to})` : "Past 30 days, UTC";
   return (
     <div className={`${DASHBOARD_PAGE_CLASS} grid gap-10`} data-testid="my-usage">
-      <DenPageHeader size="compact" title="My Usage" state={period} />
+      <DenPageHeader size="compact" title={<PublicPart path="dashboard.usage.personal.heading" value={{ label: "My Usage" }}>
+        {({ label }) => label}
+      </PublicPart>} state={period} />
       <SpendLimits orgId={orgId} />
+      {toolActivityMemberId ? <ToolActivityHistory key={toolActivityMemberId} orgId={orgId} memberId={toolActivityMemberId} /> : null}
       <PastUsage query={usage} />
       <ModelCatalog query={usage} />
     </div>
   );
 }
 
-function Section({ title, detail, testId, children }: { title: string; detail?: ReactNode; testId: string; children: ReactNode }) {
+function Section({ title, detail, testId, children }: { title: ReactNode; detail?: ReactNode; testId: string; children: ReactNode }) {
   const id = useId();
   return (
     <section aria-labelledby={id} data-testid={testId} className="min-w-0">
@@ -80,26 +91,30 @@ function ErrorRetry({ message, onRetry, busy }: { message: string; onRetry: () =
   );
 }
 
-function SpendLimits({ orgId }: { orgId: string }) {
+export function SpendLimits({ orgId }: { orgId: string }) {
   const limits = useMyGatewayLimits(orgId);
   const ask = useAskForMoreUsage(orgId);
   const [askingId, setAskingId] = useState<string | null>(null);
   const status = limits.data;
+  const external = status?.externalBudgets ?? [];
   const groups = status ? gatewayUsageLimitGroups(status) : [];
-  const labelled = groups.some((group) => group.providerName !== null);
+  const labelled = external.length > 0 || groups.some((group) => group.providerName !== null);
   return (
-    <Section title="Spend limits" testId="my-usage-limits" detail={groups.length ? "Set by your organization" : undefined}>
+    <Section title={<PublicPart path="dashboard.usage.personal.limits.heading" value={{ label: "Spend limits" }}>
+      {({ label }) => label}
+    </PublicPart>} testId="my-usage-limits">
       <div className={`${AUTOMATION_CARD_CLASS} min-w-0`}>
-        {limits.isPending ? <div role="status" aria-label="Loading spend limits" className="grid gap-3 p-4"><DenSkeleton className="h-4 w-40" /><DenSkeleton className="h-10 w-full" /></div>
+        {limits.isPending ? <PublicPart path="dashboard.usage.personal.limits.loading" value={{ label: "Loading spend limits" }}>
+          {({ label }) => <div role="status" aria-label={label} className="grid gap-3 p-4"><DenSkeleton className="h-4 w-40" /><DenSkeleton className="h-10 w-full" /></div>}
+        </PublicPart>
           : limits.isError ? <ErrorRetry message={limits.error.message} busy={limits.isFetching} onRetry={() => void limits.refetch()} />
-            : !groups.length ? (
+            : !groups.length && !external.length ? (
               <div className="flex flex-wrap items-center gap-3 px-4 py-3" data-testid="my-usage-no-limit">
-                <span className={`text-[13px] font-medium ${INK}`}>No limit</span>
-                <span className={`text-[13px] ${MUTED}`}>Nothing pauses your models.</span>
+                <span className={`text-[13px] font-medium ${INK}`}>{status?.externalBudgets ? "No limit" : "No OpenWork limit"}</span>
               </div>
             ) : groups.map((group) => (
               <div key={group.key} className={ROW} data-testid={group.providerName === null ? "my-usage-default-limit" : "my-usage-provider-limit"}>
-                {labelled ? <h3 className={`px-4 pt-3 text-[12px] font-medium ${INK}`}>{group.providerName === null ? "Other providers" : `Only ${group.providerName}`}</h3> : null}
+                {labelled ? <h3 className={`px-4 pt-3 text-[12px] font-medium ${INK}`}>{group.providerName === null ? "Default OpenWork limit" : `Only ${group.providerName}`}</h3> : null}
                 <ul>
                   {group.buckets.map((bucket) => (
                     <LimitRow key={bucket.id} bucket={bucket} asking={askingId === bucket.id} stale={limits.isError}
@@ -111,6 +126,7 @@ function SpendLimits({ orgId }: { orgId: string }) {
                 </ul>
               </div>
             ))}
+        {!limits.isError ? <ExternalBudgetRows budgets={external} inset /> : null}
         {status ? <LimitDetails status={status} /> : null}
       </div>
     </Section>
@@ -186,14 +202,16 @@ function LimitDetails({ status }: { status: GatewayUsageStatus }) {
   rows.push(["Chats still running", "Added when they finish"]);
   if (coverage.lastSettlementAt) rows.push(["Last updated", new Date(coverage.lastSettlementAt).toLocaleString()]);
   return (
-    <details className={`group border-t border-[var(--den-list-line)] px-4 py-3 text-[12px] ${MUTED}`}>
-      <summary className="flex w-fit cursor-pointer list-none items-center gap-1.5 [&::-webkit-details-marker]:hidden">
-        <ChevronRight className="size-3.5 transition-transform duration-150 group-open:rotate-90 motion-reduce:transition-none" aria-hidden="true" />How limits are counted
-      </summary>
-      <dl className="grid max-w-sm gap-1.5 ps-5 pt-3">
-        {rows.map(([label, value]) => <div key={label} className="flex justify-between gap-4"><dt>{label}</dt><dd className={INK}>{value}</dd></div>)}
-      </dl>
-    </details>
+    <PublicPart path="dashboard.usage.personal.limits.details" value={{ label: "How limits are counted", Icon: ChevronRight }}>
+      {({ label, Icon }) => <details className={`group border-t border-[var(--den-list-line)] px-4 py-3 text-[12px] ${MUTED}`}>
+        <summary className="flex w-fit cursor-pointer list-none items-center gap-1.5 [&::-webkit-details-marker]:hidden">
+          <Icon className="size-3.5 transition-transform duration-150 group-open:rotate-90 motion-reduce:transition-none" aria-hidden="true" />{label}
+        </summary>
+        <dl className="grid max-w-sm gap-1.5 ps-5 pt-3">
+          {rows.map(([label, value]) => <div key={label} className="flex justify-between gap-4"><dt>{label}</dt><dd className={INK}>{value}</dd></div>)}
+        </dl>
+      </details>}
+    </PublicPart>
   );
 }
 
@@ -220,11 +238,13 @@ function PastUsage({ query }: { query: UsageQuery }) {
   const value = (text: string | null) => loading ? "…" : text ?? "—";
   const spendTotal = totals.reduce((sum, row) => sum + row.costMicroUsd, 0);
   return (
-    <Section title="Past 30 days" testId="my-usage-past" detail="All AI Gateway models, including OpenWork Models">
+    <Section title={<PublicPart path="dashboard.usage.personal.history.heading" value={{ label: "Past 30 days" }}>
+      {({ label }) => label}
+    </PublicPart>} testId="my-usage-past" detail="All AI Gateway models, including OpenWork Models">
       {query.isError ? <div className={AUTOMATION_CARD_CLASS}><ErrorRetry message={query.error.message} busy={query.isFetching} onRetry={() => void query.refetch()} /></div> : (
         <div className="grid gap-4">
           <StatStrip label="Your usage in the past 30 days" columns="grid-cols-2 lg:grid-cols-4">
-            <StatCard title="Spend" value={value(metrics ? (metrics.spendMicroUsd === null ? "Unknown" : formatGatewaySpend(metrics.spendMicroUsd)) : null)}
+            <StatCard title="Recorded spend" value={value(metrics ? (metrics.spendMicroUsd === null ? "Unknown" : formatGatewaySpend(metrics.spendMicroUsd)) : null)}
               sub={metrics && metrics.unpricedRequests !== 0 ? (metrics.unpricedRequests === null ? "Some older requests may be missing a price" : `${metrics.unpricedRequests.toLocaleString()} without a price yet`) : "Approximate, at listed prices"} />
             <StatCard title="Requests" value={value(metrics?.requests == null ? null : metrics.requests.toLocaleString())} />
             <StatCard title="Tokens" value={value(metrics ? metrics.tokens.toLocaleString() : null)} sub="Reported by providers" />
@@ -234,25 +254,31 @@ function PastUsage({ query }: { query: UsageQuery }) {
 
           <div className={`${AUTOMATION_CARD_CLASS} min-w-0 p-4`} data-testid="my-usage-chart">
             <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-              <h3 className={CARD_TITLE_CLASS}>By model, per day</h3>
+              <PublicPart path="dashboard.usage.personal.history.chartHeading" value={{ label: "By model, per day" }}>
+                {({ label }) => <h3 className={CARD_TITLE_CLASS}>{label}</h3>}
+              </PublicPart>
               <div className="flex items-center gap-2">
                 <span id={`${id}-metric`} className={`text-[12px] ${MUTED}`}>Show</span>
                 <div role="group" aria-labelledby={`${id}-metric`} className="flex h-8 items-center gap-0.5 rounded-lg bg-[var(--dls-hover)] p-0.5">
                   {(["cost", "tokens"] as const).map((option) => (
-                    <button key={option} type="button" aria-pressed={metric === option} onClick={() => setMetric(option)}
-                      className={`h-full rounded-md px-3 text-[12px] font-medium outline-none focus-visible:ring-2 focus-visible:ring-[var(--dls-text-secondary)] ${metric === option ? `bg-[var(--dls-surface)] ${INK}` : `${MUTED} hover:text-[color:var(--dls-text-primary)]`}`}>
-                      {option === "cost" ? "Cost" : "Tokens"}
-                    </button>
+                    <PublicPart key={option} path="dashboard.usage.personal.history.metric" value={{ metric: option, selected: metric === option }}>
+                      <button type="button" aria-pressed={metric === option} onClick={() => setMetric(option)}
+                        className={`h-full rounded-md px-3 text-[12px] font-medium outline-none focus-visible:ring-2 focus-visible:ring-[var(--dls-text-secondary)] ${metric === option ? `bg-[var(--dls-surface)] ${INK}` : `${MUTED} hover:text-[color:var(--dls-text-primary)]`}`}>
+                        {option === "cost" ? "Cost" : "Tokens"}
+                      </button>
+                    </PublicPart>
                   ))}
                 </div>
               </div>
             </div>
-            {loading ? <DenSkeleton role="status" aria-label="Loading your usage" className="block h-52 w-full rounded-xl" />
-              : usage && chartDays ? <StackedDailyChart daily={chartDays} series={chartSeries} colors={colors}
-                valueLabel={isCost ? "Cost in USD" : "Reported tokens"} valueFormat={isCost ? "usd" : "tokens"}
-                emptyLabel={isCost ? (unknownCost ? "Cost estimates aren’t available for these requests yet." : "No recorded cost in the past 30 days.") : "No reported tokens in the past 30 days."} /> : null}
+            <PublicPart path="dashboard.usage.personal.history.chart" value={{ metric, loading }}>
+              {loading ? <div role="status" aria-label="Loading your usage"><DenSkeleton className="block h-52 w-full rounded-xl" /></div>
+                : usage && chartDays ? <StackedDailyChart daily={chartDays} series={chartSeries} colors={colors}
+                  valueLabel={isCost ? "Cost in USD" : "Reported tokens"} valueFormat={isCost ? "usd" : "tokens"}
+                  emptyLabel={isCost ? (unknownCost ? "Cost estimates aren’t available for these requests yet." : "No recorded cost in the past 30 days.") : "No reported tokens in the past 30 days."} /> : null}
+            </PublicPart>
             {usage && !isCost ? <GatewayUsageCoverageNotice usage={usage} /> : null}
-            {isCost ? <p role="note" className={`mt-4 text-[12px] leading-5 ${MUTED}`}>Costs are approximate, from each model’s listed price when the request was recorded. <a href={COSTS_DOCS} target="_blank" rel="noreferrer" className="underline underline-offset-2 hover:text-[color:var(--dls-text-primary)]">How costs are calculated</a></p> : null}
+            {isCost ? <p role="note" className={`mt-4 text-[12px] leading-5 ${MUTED}`}>{data?.externalBudgets?.some((budget) => budget.mode === "untracked") ? "Recorded cost excludes requests without cost tracking. " : null}<GatewayCostGuide /></p> : null}
           </div>
 
           {totals.length ? (
@@ -263,7 +289,7 @@ function PastUsage({ query }: { query: UsageQuery }) {
                     <ModelMark seriesId={row.id} label={row.label} />
                     <span className={`min-w-0 flex-1 truncate text-[13px] font-medium ${INK}`}>{row.label}</span>
                     <span className={`hidden w-36 text-right text-[12px] tabular-nums sm:block ${MUTED}`}>{row.tokens.toLocaleString()} tokens</span>
-                    <ShareBar value={row.costMicroUsd} max={totals[0]?.costMicroUsd ?? 0} label={spendTotal > 0 ? `${Math.round((row.costMicroUsd / spendTotal) * 100)}% of your spend` : "No recorded cost"} />
+                    <ShareBar value={row.costMicroUsd} max={totals[0]?.costMicroUsd ?? 0} label={spendTotal > 0 ? `${Math.round((row.costMicroUsd / spendTotal) * 100)}% of recorded spend` : "No recorded cost"} />
                     <span className={`w-20 shrink-0 text-right text-[13px] font-medium tabular-nums ${INK}`}>{row.unpriced && !row.costMicroUsd ? "Unknown" : formatGatewaySpend(row.costMicroUsd)}</span>
                   </li>
                 ))}
@@ -293,9 +319,13 @@ function ModelCatalog({ query }: { query: UsageQuery }) {
   const data = query.data;
   const comparison = data ? gatewayModelCostComparison(data) : null;
   return (
-    <Section title="Models you can use" testId="my-usage-catalog">
+    <Section title={<PublicPart path="dashboard.usage.personal.catalog.heading" value={{ label: "Models you can use" }}>
+      {({ label }) => label}
+    </PublicPart>} testId="my-usage-catalog">
       <div className={`${AUTOMATION_CARD_CLASS} min-w-0`}>
-        {query.isPending ? <div role="status" aria-label="Loading models" className="grid gap-3 p-4"><DenSkeleton className="h-4 w-56" /><DenSkeleton className="h-24 w-full" /></div>
+        {query.isPending ? <PublicPart path="dashboard.usage.personal.catalog.loading" value={{ label: "Loading models" }}>
+          {({ label }) => <div role="status" aria-label={label} className="grid gap-3 p-4"><DenSkeleton className="h-4 w-56" /><DenSkeleton className="h-24 w-full" /></div>}
+        </PublicPart>
           : query.isError ? <ErrorRetry message={query.error.message} busy={query.isFetching} onRetry={() => void query.refetch()} />
             : !data || !comparison ? null
               : !comparison.rows.length ? <p role="status" className={`px-4 py-3 text-[13px] ${MUTED}`} data-testid="my-usage-no-models">No AI Gateway models are shared with you yet. Ask an admin for access.</p>
@@ -311,7 +341,7 @@ function ModelCatalog({ query }: { query: UsageQuery }) {
                           <span className="min-w-0 flex-1">
                             <span className="flex flex-wrap items-center gap-2">
                               <span className={`truncate text-[13px] font-medium ${INK}`}>{row.model.name}</span>
-                              {row.inUse ? <DenBadge size="sm" tone="info">What you use now</DenBadge> : null}
+                              {row.inUse ? <DenBadge size="sm" tone="info">Used in past 30 days</DenBadge> : null}
                             </span>
                             <span className={`block truncate text-[12px] ${MUTED}`}>{row.model.providerName}{row.model.price ? `: ${priceLine(row.model.price)}` : ""}</span>
                           </span>

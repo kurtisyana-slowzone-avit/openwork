@@ -30,7 +30,7 @@ import {
   TeamMemberTable,
 } from "@openwork-ee/den-db/schema"
 import { createDenTypeId, normalizeDenTypeId } from "@openwork-ee/utils/typeid"
-import { hasSkillFrontmatterName, parseSkillMarkdown } from "@openwork-ee/utils"
+import { hasSkillFrontmatterName, parseMarkdownFrontmatter, parseSkillMarkdown } from "@openwork-ee/utils"
 import { isAuthoredMcpAppVersion, redactMcpAppRevision } from "@openwork/types/mcp-app"
 import type { PluginArchActorContext, PluginArchResourceKind, PluginArchRole } from "./access.js"
 import { canManageAllPluginArchResources, PluginArchAuthorizationError, pluginArchHasPermission, requirePluginArchResourceRole, resolvePluginArchGrantRole, resolvePluginArchPluginRoles, resolvePluginArchResourceRole } from "./access.js"
@@ -48,6 +48,7 @@ import {
   getGithubAppSummary,
   getGithubConnectorAppConfig,
   getGithubRepositoryHeadSha,
+  getGithubRepositoryBlobBytes,
   getGithubRepositoryTextFile,
   getGithubRepositoryTree,
   getGithubInstallationSummary,
@@ -58,6 +59,12 @@ import {
 import { approvedGithubInstallationOwner, githubAccountInstallationId, GithubInstallationApprovalError, requireApprovedGithubInstallation } from "./github-installation-policy.js"
 import {
   buildGithubRepoDiscovery,
+  githubSkillFolderFiles,
+  githubSkillFolderProblem,
+  githubSkillFolderRepositoryPath,
+  githubSkillFolderRevisionRef,
+  type GithubSkillFolderFile,
+  type GithubSkillFolderProblem,
   type GithubDiscoveredPlugin,
   type GithubDiscoveryClassification,
   type GithubMarketplaceInfo,
@@ -83,7 +90,6 @@ import { latestConfigObjectVersions } from "../../../config-object-versions.js"
 import {
   checkSkillFileEntries,
   checkSkillFiles,
-  isSkillFileText,
   sameSkillFiles,
   selectSkillFilesBySize,
   skillFilesFromPayload,
@@ -110,7 +116,7 @@ import {
   listExternalMcpConnections,
   replaceExternalMcpConnectionAccessForPluginBinding,
 } from "../../../capability-sources/external-mcp-connections.js"
-import { connectExternalMcp } from "../../../capability-sources/external-mcp-client-runtime.js"
+import { connectExternalMcp } from "../../../capability-sources/enterprise-mcp-client-adapter.js"
 import {
   externalMcpDiagnosticForLog,
   externalMcpDiagnosticForResponse,
@@ -125,6 +131,8 @@ import {
   upsertPluginMcpRequirementBinding,
   type PluginMcpRequirementBindingRow,
 } from "../../../mcp/plugin-mcp-requirement-bindings.js"
+import { commitArtifactRevision } from "../../../drives/artifact-package.js"
+import { callerOf, enabledConnection } from "../../../drives/connection.js"
 import { deleteMcpAppStorage } from "../../../mcp-app-storage/lifecycle.js"
 import { openworkYourConnectionsUrl } from "../../../mcp/connection-navigation.js"
 import {
@@ -203,6 +211,16 @@ type GithubDiscoveryImportPlan = {
   objectType: ConnectorMappingRow["objectType"]
   paths: string[]
   selector: string
+  skillFilesByPath?: Record<string, GithubSkillFolderFile[]>
+}
+
+type GithubSkippedSkill = { path: string; file: string | null; problem: string }
+
+type GithubImportPlanInput = {
+  fileShaByPath?: Record<string, string>
+  mapping: ReturnType<typeof serializeConnectorMapping>
+  paths: string[]
+  skillFilesByPath?: Record<string, GithubSkillFolderFile[]>
 }
 
 type GithubDiscoveryCacheEntry = {
@@ -414,11 +432,16 @@ function normalizeOptionalString(value: string | null | undefined) {
   return trimmed ? trimmed : null
 }
 
-function firstTextLine(value: string) {
-  return value
-    .split(/\r?\n/g)
-    .map((line) => line.trim())
-    .filter(Boolean)[0] ?? ""
+const thematicBreak = /^(?:-{3,}|\*{3,}|_{3,})$/
+
+function markdownProjection(source: string) {
+  const { data, body } = parseMarkdownFrontmatter(source)
+  const lines = body.split("\n").map(line => stripLineDecorators(line.trim()))
+    .filter(line => line && !thematicBreak.test(line))
+  return {
+    title: data.title || data.name || lines[0],
+    description: data.description || data.summary || lines[1],
+  }
 }
 
 function stripLineDecorators(value: string) {
@@ -629,6 +652,21 @@ async function getPublicGithubTextFile(input: { branch: string; discoveryPath: s
   return await response.text()
 }
 
+async function getPublicGithubFileBytes(input: { branch: string; discoveryPath: string; snapshot: PublicGithubTreeSnapshot }) {
+  const fullPath = input.snapshot.fullPathByDiscoveryPath.get(input.discoveryPath) ?? input.discoveryPath
+  const { owner, repo } = publicGithubRepoParts(input.snapshot.repositoryFullName)
+  const ref = input.snapshot.headSha || input.branch
+  const response = await fetch(
+    `${publicGithubRawBase()}/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${ref.split("/").map(encodeURIComponent).join("/")}/${fullPath.split("/").map(encodeURIComponent).join("/")}`,
+    { headers: { "User-Agent": "openwork-den-api" } },
+  )
+  if (response.status === 404) return null
+  if (!response.ok) {
+    throw new PluginArchRouteFailure(502, "github_request_failed", `GitHub file download failed with status ${response.status}.`)
+  }
+  return new Uint8Array(await response.arrayBuffer())
+}
+
 async function getPublicGithubDiscoveryFileTexts(snapshot: PublicGithubTreeSnapshot) {
   const interestingPaths = new Set<string>()
   const knownPaths = new Set(snapshot.treeEntries.map((entry) => entry.path))
@@ -775,25 +813,19 @@ function deriveProjection(input: { objectType: ConfigObjectRow["objectType"]; va
   const metadata = input.value.metadata ?? {}
   const payload = input.value.normalizedPayloadJson ?? {}
   const rawSourceText = normalizeOptionalString(input.value.rawSourceText)
+  const markdown = rawSourceText ? markdownProjection(rawSourceText) : null
   const titleCandidate = [
     typeof metadata.title === "string" ? metadata.title : null,
     typeof metadata.name === "string" ? metadata.name : null,
     typeof payload.title === "string" ? payload.title : null,
     typeof payload.name === "string" ? payload.name : null,
-    rawSourceText ? stripLineDecorators(firstTextLine(rawSourceText)) : null,
+    markdown?.title,
   ].find((value) => Boolean(normalizeOptionalString(value ?? undefined)))
 
   const descriptionCandidate = [
     typeof metadata.description === "string" ? metadata.description : null,
     typeof payload.description === "string" ? payload.description : null,
-    rawSourceText
-      ? rawSourceText
-        .split(/\r?\n/g)
-        .map((line) => stripLineDecorators(line.trim()))
-        .filter(Boolean)
-        .slice(1)
-        .find(Boolean) ?? null
-      : null,
+    markdown?.description,
   ].find((value) => Boolean(normalizeOptionalString(value ?? undefined)))
 
   const title = clampCodePoints(
@@ -848,6 +880,9 @@ function serializeVersion(row: ConfigObjectVersionRow) {
 }
 
 function serializeConfigObject(row: ConfigObjectRow, latestVersion: ConfigObjectVersionRow | null) {
+  const recovered = thematicBreak.test(row.title) && latestVersion?.rawSourceText
+    && ["agent", "command", "context", "custom", "skill"].includes(row.objectType)
+    ? markdownProjection(latestVersion.rawSourceText) : null
   return {
     connectorInstanceId: row.connectorInstanceId,
     createdAt: row.createdAt.toISOString(),
@@ -856,7 +891,7 @@ function serializeConfigObject(row: ConfigObjectRow, latestVersion: ConfigObject
     currentFileName: row.currentFileName,
     currentRelativePath: row.currentRelativePath,
     deletedAt: row.deletedAt ? row.deletedAt.toISOString() : null,
-    description: row.description,
+    description: recovered ? recovered.description ?? null : row.description,
     externalKey: row.externalKey,
     id: row.id,
     latestVersion: latestVersion ? serializeVersion(latestVersion) : null,
@@ -865,7 +900,7 @@ function serializeConfigObject(row: ConfigObjectRow, latestVersion: ConfigObject
     searchText: row.searchText,
     sourceMode: row.sourceMode,
     status: row.status,
-    title: row.title,
+    title: recovered?.title ?? row.title,
     updatedAt: row.updatedAt.toISOString(),
   }
 }
@@ -1218,6 +1253,20 @@ async function getConnectorTargetRow(organizationId: OrganizationId, connectorTa
     .limit(1)
 
   return rows[0]?.target ?? null
+}
+
+async function listConnectorTargetRows(input: { connectorInstanceId: ConnectorInstanceId; filter?: SQL; limit?: number; orderBy: SQL[] }) {
+  const sortedIds = db
+    .select({ id: ConnectorTargetTable.id })
+    .from(ConnectorTargetTable)
+    .where(and(eq(ConnectorTargetTable.connectorInstanceId, input.connectorInstanceId), input.filter))
+    .orderBy(...input.orderBy)
+  const ids = (await (input.limit === undefined ? sortedIds : sortedIds.limit(input.limit))).map((row) => row.id)
+  if (ids.length === 0) return []
+
+  const rows = await db.select().from(ConnectorTargetTable).where(inArray(ConnectorTargetTable.id, ids))
+  const rowById = new Map(rows.map((row) => [row.id, row]))
+  return ids.flatMap((id) => rowById.get(id) ?? [])
 }
 
 async function getConnectorMappingRow(organizationId: OrganizationId, connectorMappingId: ConnectorMappingId) {
@@ -1682,7 +1731,13 @@ export async function createConfigObject(input: {
     ? await skillVersionPayload({ organizationId, value: input.value, allowStoredFileRefs: input.allowStoredFileRefs })
     : input.value.normalizedPayloadJson ?? null
 
-  await db.transaction(async (tx) => {
+  const driveOwner = input.objectType === "app" && internal === INTERNAL_MCP_APP_WRITE
+    ? callerOf(input.context.organizationContext) : null
+  const target = driveOwner && await enabledConnection(driveOwner) ? driveOwner : null
+  const rawSourceText = normalizeOptionalString(input.value.rawSourceText)
+  await commitArtifactRevision(target, {
+    configObjectId, id: versionId, organizationId, createdAt: now, createdByOrgMembershipId, normalizedPayloadJson, rawSourceText,
+  }, async tx => {
     await tx.insert(ConfigObjectTable).values({
       createdAt: now,
       createdByOrgMembershipId,
@@ -1712,7 +1767,7 @@ export async function createConfigObject(input: {
         isDeletedVersion: false,
         normalizedPayloadJson,
         organizationId,
-        rawSourceText: normalizeOptionalString(input.value.rawSourceText),
+        rawSourceText,
       schemaVersion: normalizeOptionalString(input.value.schemaVersion),
       sourceRevisionRef: null,
     })
@@ -1808,6 +1863,19 @@ export async function getLatestConfigObjectVersion(input: { context: PluginArchA
   return serializeVersion(rows[0])
 }
 
+async function refuseSourceManagedEdit(row: ConfigObjectRow) {
+  if (row.sourceMode !== "connector" && row.connectorInstanceId === null) return
+  const [instance] = row.connectorInstanceId
+    ? await db.select({ name: ConnectorInstanceTable.name }).from(ConnectorInstanceTable).where(eq(ConnectorInstanceTable.id, row.connectorInstanceId)).limit(1)
+    : []
+  const source = instance?.name ? `"${instance.name}"` : "a connected source"
+  throw new PluginArchRouteFailure(
+    409,
+    "source_managed",
+    `"${row.title}" is synced from ${source} and is read-only here. Change it in the repository: the next sync brings the change to everyone.`,
+  )
+}
+
 export async function createConfigObjectVersion(input: {
   context: PluginArchActorContext
   configObjectId: ConfigObjectId
@@ -1825,6 +1893,7 @@ export async function createConfigObjectVersion(input: {
     if (latest) rejectAuthoredMcpAppWrite(latest)
   }
   await requirePluginArchResourceRole({ context: input.context, resourceId: row.id, resourceKind: "config_object", role: "editor" })
+  await refuseSourceManagedEdit(row)
 
   const now = new Date()
   const projection = deriveProjection({ objectType: row.objectType, value: input.value })
@@ -3670,12 +3739,11 @@ export async function getMarketplaceResolved(input: { context: PluginArchActorCo
           .from(ConnectorAccountTable)
           .where(eq(ConnectorAccountTable.id, instance.connectorAccountId))
           .limit(1)
-        const [target] = await db
-          .select()
-          .from(ConnectorTargetTable)
-          .where(eq(ConnectorTargetTable.connectorInstanceId, instance.id))
-          .orderBy(asc(ConnectorTargetTable.createdAt), asc(ConnectorTargetTable.id))
-          .limit(1)
+        const [target] = await listConnectorTargetRows({
+          connectorInstanceId: instance.id,
+          limit: 1,
+          orderBy: [asc(ConnectorTargetTable.createdAt), asc(ConnectorTargetTable.id)],
+        })
         const targetConfig = target?.targetConfigJson && typeof target.targetConfigJson === "object"
           ? target.targetConfigJson as Record<string, unknown>
           : {}
@@ -4384,11 +4452,10 @@ export async function removeConnectorInstance(input: { connectorInstanceId: Conn
 
 export async function listConnectorTargets(input: { connectorInstanceId: ConnectorInstanceId; context: PluginArchActorContext; cursor?: string; limit?: number; q?: string; targetKind?: ConnectorTargetRow["targetKind"] }) {
   await ensureVisibleConnectorInstance(input.context, input.connectorInstanceId)
-  const rows = await db
-    .select()
-    .from(ConnectorTargetTable)
-    .where(eq(ConnectorTargetTable.connectorInstanceId, input.connectorInstanceId))
-    .orderBy(desc(ConnectorTargetTable.updatedAt), desc(ConnectorTargetTable.id))
+  const rows = await listConnectorTargetRows({
+    connectorInstanceId: input.connectorInstanceId,
+    orderBy: [desc(ConnectorTargetTable.updatedAt), desc(ConnectorTargetTable.id)],
+  })
 
   const filtered = rows
     .filter((row) => !input.targetKind || row.targetKind === input.targetKind)
@@ -4585,11 +4652,10 @@ export async function retryConnectorSyncEvent(input: { connectorSyncEventId: Con
 
 export async function syncConnectorInstanceNow(input: { connectorInstanceId: ConnectorInstanceId; context: PluginArchActorContext }) {
   const instance = await ensureEditableConnectorInstance(input.context, input.connectorInstanceId)
-  const targets = await db
-    .select()
-    .from(ConnectorTargetTable)
-    .where(eq(ConnectorTargetTable.connectorInstanceId, instance.id))
-    .orderBy(asc(ConnectorTargetTable.createdAt), asc(ConnectorTargetTable.id))
+  const targets = await listConnectorTargetRows({
+    connectorInstanceId: instance.id,
+    orderBy: [asc(ConnectorTargetTable.createdAt), asc(ConnectorTargetTable.id)],
+  })
 
   let enqueuedCount = 0
   for (const target of targets) {
@@ -4695,9 +4761,14 @@ function buildGithubDiscoveryImportPlans(input: { discoveredPlugins: GithubDisco
     discoveryMappingsForPlugin(plugin).map((mapping) => {
       const entries = importableGithubPathsForMapping({ mapping, treeEntries: input.treeEntries })
       const fileShaByPath: Record<string, string> = {}
+      const skillFilesByPath: Record<string, GithubSkillFolderFile[]> = {}
       for (const entry of entries) {
+        const skillFiles = mapping.objectType === "skill" ? githubSkillFolderFiles({ skillPath: entry.path, treeEntries: input.treeEntries }) : null
+        if (skillFiles) {
+          skillFilesByPath[entry.path] = skillFiles
+        }
         if (entry.sha) {
-          fileShaByPath[entry.path] = entry.sha
+          fileShaByPath[entry.path] = skillFiles ? githubSkillFolderRevisionRef({ skillSha: entry.sha, files: skillFiles }) : entry.sha
         }
       }
       return {
@@ -4705,6 +4776,7 @@ function buildGithubDiscoveryImportPlans(input: { discoveredPlugins: GithubDisco
         objectType: mapping.objectType,
         paths: entries.map((entry) => entry.path),
         selector: mapping.selector,
+        ...(mapping.objectType === "skill" ? { skillFilesByPath } : {}),
       } satisfies GithubDiscoveryImportPlan
     }),
   ])) satisfies Record<string, GithubDiscoveryImportPlan[]>
@@ -5083,16 +5155,16 @@ async function getPublicGithubSkillFiles(input: { snapshot: PublicGithubTreeSnap
   const entries = githubSkillFolderEntries({ sourcePath: input.sourcePath, treeEntries: input.snapshot.treeEntries })
   const selection = selectSkillFilesBySize(entries)
   const discoveryPathByPath = new Map(entries.map((entry) => [entry.path, entry.discoveryPath]))
-  const texts = await mapPublicGithubConcurrently(selection.included, (path) => getPublicGithubTextFile({
+  const contents = await mapPublicGithubConcurrently(selection.included, (path) => getPublicGithubFileBytes({
     branch: input.snapshot.branch,
     discoveryPath: discoveryPathByPath.get(path) ?? path,
     snapshot: input.snapshot,
   }))
-  const files: Array<{ path: string; text: string }> = []
+  const files: SkillFileBody[] = []
   const leftOut = [...selection.leftOut]
   for (const [index, path] of selection.included.entries()) {
-    const text = texts[index]
-    if (typeof text === "string" && isSkillFileText(text)) files.push({ path, text })
+    const bytes = contents[index]
+    if (bytes) files.push({ path, bytes })
     else leftOut.push(path)
   }
   const checked = checkSkillFiles(files)
@@ -6532,16 +6604,15 @@ async function getGithubDiscoveryContext(input: { connectorInstanceId: Connector
   if (connectorInstance.status !== "active") throw new GithubInstallationApprovalError()
   const installationId = await approvedGithubInstanceInstallationId(connectorInstance)
 
-  const targetRows = await db
-    .select()
-    .from(ConnectorTargetTable)
-    .where(and(
-      eq(ConnectorTargetTable.connectorInstanceId, connectorInstance.id),
+  const targetRows = await listConnectorTargetRows({
+    connectorInstanceId: connectorInstance.id,
+    filter: and(
       eq(ConnectorTargetTable.organizationId, connectorInstance.organizationId),
       eq(ConnectorTargetTable.connectorType, "github"),
-    ))
-    .orderBy(asc(ConnectorTargetTable.createdAt), asc(ConnectorTargetTable.id))
-    .limit(1)
+    ),
+    limit: 1,
+    orderBy: [asc(ConnectorTargetTable.createdAt), asc(ConnectorTargetTable.id)],
+  })
   const connectorTarget = targetRows[0] ?? null
   if (!connectorTarget) {
     throw new PluginArchRouteFailure(404, "connector_target_not_found", "GitHub connector target not found.")
@@ -6654,6 +6725,7 @@ async function maybeAutoImportGithubConnectorInstance(input: {
       discoveredPluginCount: 0,
       materializedConfigObjectCount: 0,
       materializedConfigObjects: [],
+      skippedSkills: [],
       sourceRevisionRef: null,
     }
   }
@@ -6695,6 +6767,7 @@ async function maybeAutoImportGithubConnectorInstance(input: {
       title: object.title,
       versionId: object.latestVersion?.id ?? null,
     })),
+    skippedSkills: applied.skippedSkills,
     sourceRevisionRef: applied.sourceRevisionRef,
   }
 }
@@ -6736,7 +6809,7 @@ async function executeGithubConnectorSyncEventOnPrimary(input: { connectorSyncEv
   const completedAt = new Date()
   const eventStatus: ConnectorSyncEventRow["status"] = !autoImportSummary.autoImported
     ? "ignored"
-    : autoImportSummary.materializedConfigObjectCount > 0
+    : autoImportSummary.materializedConfigObjectCount > 0 && autoImportSummary.skippedSkills.length === 0
       ? "completed"
       : "partial"
   const summaryJson = {
@@ -6753,6 +6826,8 @@ async function executeGithubConnectorSyncEventOnPrimary(input: { connectorSyncEv
     createdPlugins: autoImportSummary.createdPlugins,
     materializedConfigObjectCount: autoImportSummary.materializedConfigObjectCount,
     materializedConfigObjects: autoImportSummary.materializedConfigObjects,
+    skippedCount: autoImportSummary.skippedSkills.length,
+    failures: autoImportSummary.skippedSkills,
     startedAt: startedAt.toISOString(),
     completedAt: completedAt.toISOString(),
     durationMs: completedAt.getTime() - startedAt.getTime(),
@@ -6772,7 +6847,7 @@ async function executeGithubConnectorSyncEventOnPrimary(input: { connectorSyncEv
 }
 
 async function getGithubDiscoveryFileTexts(input: {
-  branch: string
+  ref: string
   config: ReturnType<typeof githubConnectorAppConfig>
   installationId: number
   organizationId: string
@@ -6800,7 +6875,7 @@ async function getGithubDiscoveryFileTexts(input: {
         installationId: input.installationId,
         organizationId: input.organizationId,
         path,
-        ref: input.branch,
+        ref: input.ref,
         repositoryFullName: input.repositoryFullName,
       })
     } catch (error) {
@@ -6840,7 +6915,7 @@ async function computeGithubDiscoverySnapshot(input: {
   }
 
   const fileTextByPath = await getGithubDiscoveryFileTexts({
-    branch: input.branch,
+    ref: treeSnapshot.headSha || input.branch,
     config: githubConnectorAppConfig(),
     installationId: input.installationId,
     organizationId: input.organizationId,
@@ -6913,6 +6988,12 @@ async function persistGithubConnectorDiscoveryCache(input: {
   })
 }
 
+function githubDiscoveryCacheListsSkillFiles(cache: GithubDiscoveryCacheEntry) {
+  return Object.values(cache.importPlansByPluginKey).every((plans) => plans.every((plan) => (
+    plan.objectType !== "skill" || plan.paths.length === 0 || plan.skillFilesByPath !== undefined
+  )))
+}
+
 async function resolveGithubConnectorDiscovery(input: { connectorInstanceId: ConnectorInstanceId; context: PluginArchActorContext; forceRefresh?: boolean }) {
   const discoveryContext = await getGithubDiscoveryContext(input)
   const targetConfig = discoveryContext.connectorTarget.targetConfigJson && typeof discoveryContext.connectorTarget.targetConfigJson === "object"
@@ -6923,7 +7004,8 @@ async function resolveGithubConnectorDiscovery(input: { connectorInstanceId: Con
     && cached
     && cached.branch === discoveryContext.branch
     && cached.ref === discoveryContext.ref
-    && cached.repositoryFullName === discoveryContext.repositoryFullName) {
+    && cached.repositoryFullName === discoveryContext.repositoryFullName
+    && githubDiscoveryCacheListsSkillFiles(cached)) {
     const liveHeadSha = await getGithubRepositoryHeadSha({
       branch: discoveryContext.branch,
       config: githubConnectorAppConfig(),
@@ -7016,34 +7098,6 @@ function importableGithubPathsForMapping(input: {
     return matchingBlobs.filter((entry) => entry.path.endsWith(".md"))
   }
   return matchingBlobs
-}
-
-function parseMarkdownFrontmatter(rawSourceText: string): { body: string; data: Record<string, string> } {
-  const match = rawSourceText.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/)
-  if (!match) {
-    return { body: rawSourceText, data: {} }
-  }
-
-  const [, yaml, body] = match
-  const data: Record<string, string> = {}
-  for (const line of yaml.split(/\r?\n/)) {
-    const trimmed = line.trim()
-    if (!trimmed || trimmed.startsWith("#")) continue
-    const colonIndex = trimmed.indexOf(":")
-    if (colonIndex === -1) continue
-    const key = trimmed.slice(0, colonIndex).trim()
-    let value = trimmed.slice(colonIndex + 1).trim()
-    if (value.length > 1) {
-      const first = value[0]
-      const last = value[value.length - 1]
-      if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
-        value = value.slice(1, -1)
-      }
-    }
-    if (!key || !value) continue
-    data[key] = value
-  }
-  return { body: body ?? "", data }
 }
 
 function importedObjectMetadata(input: { objectType: ConnectorMappingRow["objectType"]; path: string; rawSourceText: string }) {
@@ -7181,13 +7235,14 @@ async function materializeGithubImportedObject(input: {
   context: PluginArchActorContext
   externalLocator: string
   rawSourceText: string
+  skillFiles?: SkillFileBody[] | null
   sourceFileRevisionRef?: string | null
   sourceRevisionRef: string
 }) {
   const organizationId = input.context.organizationContext.organization.id
   const createdByOrgMembershipId = input.context.organizationContext.currentMember.id
   const now = new Date()
-  const { metadata, projection } = deriveGithubImportedObjectProjection({
+  const { metadata: derivedMetadata, projection } = deriveGithubImportedObjectProjection({
     objectType: input.connectorMapping.objectType,
     path: input.externalLocator,
     rawSourceText: input.rawSourceText,
@@ -7201,6 +7256,14 @@ async function materializeGithubImportedObject(input: {
     externalLocator: input.externalLocator,
     organizationId,
   })
+  const writesVersion = !existingBinding
+    || (existingBinding.lastSeenSourceRevisionRef !== bindingRevisionRef && existingBinding.lastSeenSourceRevisionRef !== input.sourceRevisionRef)
+  const storedSkillFiles = writesVersion && input.skillFiles && input.skillFiles.length > 0
+    ? storedSkillFileList(await storeSkillFileBodies(organizationId, input.skillFiles))
+    : []
+  const metadata = storedSkillFiles.length > 0
+    ? { ...derivedMetadata, normalizedPayloadJson: { ...(derivedMetadata.normalizedPayloadJson ?? {}), files: storedSkillFiles } }
+    : derivedMetadata
 
   if (!existingBinding) {
     const configObjectId = createDenTypeId("configObject")
@@ -7360,12 +7423,24 @@ async function materializeGithubImportedObject(input: {
   return getConfigObjectDetail(input.context, binding.configObjectId)
 }
 
+async function fetchGithubSkillFolderFiles(input: {
+  files: GithubSkillFolderFile[]
+  fetchBlob: (sha: string) => Promise<Uint8Array>
+}): Promise<{ files: SkillFileBody[] } | GithubSkillFolderProblem> {
+  const treeProblem = githubSkillFolderProblem(input.files)
+  if (treeProblem) return treeProblem
+  const bytes = await mapPublicGithubConcurrently(input.files, (file) => input.fetchBlob(file.sha))
+  const checked = checkSkillFiles(input.files.map((file, index) => ({ path: file.path, bytes: bytes[index] })))
+  if ("problem" in checked) return { file: githubSkillFolderRepositoryPath(input.files, checked.problem.path), problem: checked.problem.message }
+  return { files: checked.files }
+}
+
 async function materializeGithubImportPlans(input: {
   connectorInstance: ReturnType<typeof serializeConnectorInstance>
   connectorSyncEventId?: ConnectorSyncEventId
   connectorTarget: ReturnType<typeof serializeConnectorTarget>
   context: PluginArchActorContext
-  importPlans: Array<{ fileShaByPath?: Record<string, string>; mapping: ReturnType<typeof serializeConnectorMapping>; paths: string[] }>
+  importPlans: GithubImportPlanInput[]
   sourceRevisionRef: string
 }) {
   const config = githubConnectorAppConfig()
@@ -7387,6 +7462,7 @@ async function materializeGithubImportPlans(input: {
   const plannedFiles = input.importPlans.flatMap((plan) => plan.paths.map((path) => ({
     mapping: plan.mapping,
     path,
+    skillFiles: plan.mapping.objectType === "skill" ? plan.skillFilesByPath?.[path] ?? null : null,
     sourceFileRevisionRef: plan.fileShaByPath?.[path] ?? null,
   })))
   const existingBindings = await Promise.all(plannedFiles.map((file) => findActiveConnectorSourceBinding({
@@ -7394,13 +7470,14 @@ async function materializeGithubImportPlans(input: {
     externalLocator: file.path,
     organizationId,
   })))
+  const ref = input.sourceRevisionRef || branch
   const fetchResults = await fetchGithubImportFilesWithRevisionGuard({
     fetchFile: (path) => getGithubRepositoryTextFile({
       config,
       installationId,
       organizationId,
       path,
-      ref: branch,
+      ref,
       repositoryFullName,
     }),
     files: plannedFiles.map((file, index) => ({
@@ -7412,6 +7489,7 @@ async function materializeGithubImportPlans(input: {
   })
 
   const materializedConfigObjects: ReturnType<typeof serializeConfigObject>[] = []
+  const skippedSkills: GithubSkippedSkill[] = []
   let firstFetchFailure: { error: unknown } | null = null
   for (const [index, file] of plannedFiles.entries()) {
     const result = fetchResults[index]
@@ -7429,6 +7507,25 @@ async function materializeGithubImportPlans(input: {
     if (!result.rawSourceText) {
       continue
     }
+    let skillFiles: SkillFileBody[] | null = null
+    if (file.skillFiles) {
+      let folder: Awaited<ReturnType<typeof fetchGithubSkillFolderFiles>>
+      try {
+        folder = await fetchGithubSkillFolderFiles({
+          files: file.skillFiles,
+          fetchBlob: (sha) => getGithubRepositoryBlobBytes({ config, installationId, organizationId, repositoryFullName, sha }),
+        })
+      } catch (error) {
+        firstFetchFailure = firstFetchFailure ?? { error }
+        continue
+      }
+      if (!("files" in folder)) {
+        logger.warn("github skill not synced", { path: file.path, file: folder.file, problem: folder.problem })
+        skippedSkills.push({ path: file.path, file: folder.file, problem: folder.problem })
+        continue
+      }
+      skillFiles = folder.files
+    }
     materializedConfigObjects.push(await materializeGithubImportedObject({
       connectorInstance: input.connectorInstance,
       connectorMapping: file.mapping,
@@ -7437,6 +7534,7 @@ async function materializeGithubImportPlans(input: {
       context: input.context,
       externalLocator: file.path,
       rawSourceText: result.rawSourceText,
+      skillFiles,
       sourceFileRevisionRef: file.sourceFileRevisionRef,
       sourceRevisionRef: input.sourceRevisionRef,
     }))
@@ -7446,7 +7544,7 @@ async function materializeGithubImportPlans(input: {
     wrapGithubConnectorError(firstFetchFailure.error)
   }
 
-  return materializedConfigObjects
+  return { materializedConfigObjects, skippedSkills }
 }
 
 async function ensureDiscoveryPlugin(input: {
@@ -7724,7 +7822,7 @@ export async function applyGithubConnectorDiscovery(input: { autoImportNewPlugin
 
   const plugins = [] as Array<ReturnType<typeof serializePlugin>>
   const mappings = [] as Array<ReturnType<typeof serializeConnectorMapping>>
-  const importPlans = [] as Array<{ fileShaByPath?: Record<string, string>; mapping: ReturnType<typeof serializeConnectorMapping>; paths: string[] }>
+  const importPlans: GithubImportPlanInput[] = []
   for (const discoveredPlugin of selectedPlugins) {
     const plugin = await ensureDiscoveryPlugin({
       context: input.context,
@@ -7754,11 +7852,11 @@ export async function applyGithubConnectorDiscovery(input: { autoImportNewPlugin
         selector: plan.selector,
       })
       mappings.push(mapping)
-      importPlans.push({ fileShaByPath: plan.fileShaByPath, mapping, paths: plan.paths })
+      importPlans.push({ fileShaByPath: plan.fileShaByPath, mapping, paths: plan.paths, skillFilesByPath: plan.skillFilesByPath })
     }
   }
 
-  const materializedConfigObjects = await materializeGithubImportPlans({
+  const { materializedConfigObjects, skippedSkills } = await materializeGithubImportPlans({
     connectorInstance: discovery.connectorInstance,
     connectorSyncEventId: input.connectorSyncEventId,
     connectorTarget: discovery.connectorTarget,
@@ -7775,6 +7873,7 @@ export async function applyGithubConnectorDiscovery(input: { autoImportNewPlugin
     createdPlugins: plugins,
     createdMappings: mappings,
     materializedConfigObjects,
+    skippedSkills,
     sourceRevisionRef: discovery.cache.sourceRevisionRef,
   }
 }

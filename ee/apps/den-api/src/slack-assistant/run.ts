@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { GATEWAY_MODEL_ERRORS, gatewayModelError } from "@openwork/types/den/gateway"
 import { composeSlackMessages, markdownToSlackParts, postSlackMessage, type SlackComposeOptions, type SlackOutgoingMessage } from "./rich-message.js"
 import { excerpt, markdownToPlainText, slackSafeText, splitSlackText, withoutSlackBroadcasts } from "./slack-text.js"
 import type { RunnerFailure, SlackRunner, SlackRunSnapshot, SlackRunStep, SlackSessionSettings } from "./headless.js"
@@ -21,11 +22,13 @@ export const checkpointSchema = z.object({
   recipientUserId: z.string().optional(),
   recipientTeamId: z.string().optional(),
   finalStatus: z.enum(["active", "suspended"]).default("active"),
+  runnerError: z.string().optional(),
   startedAt: z.number().optional(),
   stillWorkingShown: z.boolean().default(false),
   quiet: z.boolean().default(false),
   lastCheckInAt: z.number().optional(),
   queuedNoticeShown: z.boolean().default(false),
+  webReview: z.boolean().optional(),
   live: z.boolean().default(true),
   sessionResets: z.number().default(0),
   workbot: z.boolean().default(false),
@@ -76,6 +79,7 @@ export function formatElapsed(ms: number) {
 }
 
 function failureText(terminalError: { code: string }) {
+  if (gatewayModelError(terminalError.code)) return GATEWAY_MODEL_ERRORS[terminalError.code]
   return terminalError.code === "stuck_repeating"
     ? "I got stuck repeating the same step, so I stopped. Try again, or ask in a different way."
     : "This task couldn't finish. Try again, or ask in a different way."
@@ -292,6 +296,7 @@ export async function advanceSlackRun(input: RunInput): Promise<Step> {
       if (!read.ok) return read.error === "unknown_session" ? startInFreshSession(input, cp) : retryLater(read, cp)
       const snapshot = read.snapshot
       if (snapshot.terminalError) {
+        cp.runnerError = snapshot.terminalError.code
         await appendText(input.slack, cp, failureText(snapshot.terminalError), now)
         cp.finalStatus = "suspended"
         cp.phase = "finish"
@@ -311,6 +316,7 @@ export async function advanceSlackRun(input: RunInput): Promise<Step> {
       const snapshot = read.snapshot
       if (cp.workbot) await noteBackground(input, cp, snapshot)
       if (snapshot.terminalError) {
+        cp.runnerError = snapshot.terminalError.code
         await appendText(input.slack, cp, failureText(snapshot.terminalError), now)
         cp.finalStatus = "suspended"
         cp.phase = "finish"
@@ -575,6 +581,7 @@ async function applyReply(input: RunInput, cp: Checkpoint, snapshot: SlackRunSna
     await input.persist?.(cp)
   }
   if (snapshot.terminalError) {
+    cp.runnerError = snapshot.terminalError.code
     await appendText(input.slack, cp, `\n\n${failureText(snapshot.terminalError)}`, now)
     cp.finalStatus = "suspended"
     cp.phase = "finish"
@@ -722,6 +729,7 @@ async function startInFreshSession(input: { clearSession: () => Promise<void>; p
   await input.clearSession()
   cp.sessionId = undefined
   cp.phase = "create"
+  cp.runnerError = undefined
   cp.sentText = ""
   cp.steps = {}
   cp.liveStep = undefined

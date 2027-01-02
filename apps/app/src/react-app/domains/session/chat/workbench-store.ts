@@ -207,7 +207,7 @@ export function useRouteWorkbench(input: SyncWorkbenchInput): WorkbenchSnapshot 
   const snapshot = useMemo(() => syncWorkbenchSnapshot(current, input), [current, input]);
   const sync = current.sync;
   useEffect(() => {
-    sync(input);
+    sync(input, { from: current, snapshot });
   }, [sync, input]);
   return snapshot;
 }
@@ -267,6 +267,23 @@ export function setWorkbenchSideChat(
       })();
   const ownsVisibleSession = isSameWorkbenchSession(current.primary, owner);
   return withSideChats(current, sideChats, ownsVisibleSession ? { secondary: chat, pane: "secondary" } : {});
+}
+
+export type OpenSideChatOptions = {
+  activateOwner?: boolean;
+};
+
+export function openWorkbenchSideChatForOwner(
+  current: WorkbenchSnapshot,
+  owner: WorkbenchSessionTab,
+  sideChat: WorkbenchSessionTab,
+  options: OpenSideChatOptions = {},
+): WorkbenchSnapshot {
+  if (isSameWorkbenchSession(owner, sideChat)) return current;
+  const activated = options.activateOwner && !isSameWorkbenchSession(current.primary, owner)
+    ? { ...current, primary: owner, secondary: null, focusedPane: "primary" as const } : current;
+  const withTabs = openWorkbenchTab(openWorkbenchTab(activated, owner), sideChat);
+  return setWorkbenchSideChat(withTabs, owner, sideChat);
 }
 
 export function replaceWorkbenchSideChat(
@@ -346,13 +363,14 @@ export function focusWorkbenchPane(
 }
 
 type WorkbenchStore = WorkbenchSnapshot & {
-  sync: (input: SyncWorkbenchInput) => void;
+  sync: (input: SyncWorkbenchInput, computed?: { from: WorkbenchSnapshot; snapshot: WorkbenchSnapshot }) => void;
   openTab: (tab: WorkbenchSessionTab) => void;
   closeTab: (tab: SessionKey) => void;
   archiveTab: (tab: SessionKey) => void;
   setSplit: (session: SessionKey | null) => void;
   navigateSplit: (session: SessionKey) => void;
   setSideChat: (owner: WorkbenchSessionTab, session: WorkbenchSessionTab) => void;
+  openSideChatForOwner: (owner: WorkbenchSessionTab, sideChat: WorkbenchSessionTab, options?: OpenSideChatOptions) => void;
   replaceSideChat: (from: SessionKey, to: SessionKey) => void;
   removeSideChat: (session: SessionKey) => void;
   focusSideChat: (session: SessionKey) => void;
@@ -374,13 +392,14 @@ function persistedSideChats(value: unknown): Record<string, WorkbenchSessionTab[
 
 export const useWorkbenchStore = create<WorkbenchStore>()(persist((set) => ({
   ...initialWorkbenchSnapshot,
-  sync: (input) => set((state) => syncWorkbenchSnapshot(state, input)),
+  sync: (input, computed) => set((state) => computed?.from === state ? computed.snapshot : syncWorkbenchSnapshot(state, input)),
   openTab: (tab) => set((state) => openWorkbenchTab(state, tab)),
   closeTab: (tab) => set((state) => closeWorkbenchTab(state, tab)),
   archiveTab: (tab) => set((state) => closeWorkbenchTab(state, tab, false)),
   setSplit: (session) => set((state) => setWorkbenchSplit(state, session)),
   navigateSplit: (session) => set((state) => navigateWorkbenchSideChat(state, session)),
   setSideChat: (owner, session) => set((state) => setWorkbenchSideChat(state, owner, session)),
+  openSideChatForOwner: (owner, sideChat, options) => set((state) => openWorkbenchSideChatForOwner(state, owner, sideChat, options)),
   replaceSideChat: (from, to) => set((state) => replaceWorkbenchSideChat(state, from, to)),
   removeSideChat: (session) => set((state) => removeWorkbenchSideChat(state, session)),
   focusSideChat: (session) => set((state) => focusWorkbenchSideChat(state, session)),

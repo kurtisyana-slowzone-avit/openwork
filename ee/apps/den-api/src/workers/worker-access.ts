@@ -4,13 +4,12 @@ import type { DenTypeId } from "@openwork-ee/utils/typeid"
 import type { ComputerSize } from "@openwork/types/den/computer-sizes"
 import { db } from "../db.js"
 import { appLogger } from "../observability/logger.js"
-import type { RuntimeInstanceInspection, RuntimeInstanceRecord } from "@openwork-ee/cloud-runtime/orchestrator"
+import type { RuntimeInstanceInspection, RuntimeInstanceRecord, WakeInput } from "@openwork-ee/cloud-runtime/orchestrator"
 import { CLOUD_INSTANCE_BACKEND } from "./cloud-constants.js"
 import { cloudRuntimeStore, currentCloudImageVersion, getCloudRuntime } from "./cloud-runtime.js"
 import { recoverClaimedCloudWorker, wakeCloudWorker } from "./cloud-lifecycle.js"
 import { probeCloudWorkerActivity, type ProbeCloudWorkerActivity } from "./cloud-activity.js"
 import { env } from "../env.js"
-import { organizationFeatureEnabled } from "../features.js"
 import { fetchWithConnectRetry, previewFetch } from "./preview-fetch.js"
 import {
   cloudStartupFailureFromWorker,
@@ -92,6 +91,8 @@ export type ResolveCloudRuntimeStateOptions = {
 }
 
 export type ResolveCloudRuntimeAccessOptions = Partial<ResolveCloudRuntimeStateOptions> & {
+  passive?: boolean
+  existingInstance?: WakeInput["existingInstance"]
   loadWorker?: (ownership: CloudRuntimeOwnership) => Promise<CloudRuntimeWorker | null>
 }
 
@@ -221,11 +222,12 @@ export function grantedSharedCloudWorkerCondition(organizationId: OrganizationId
 async function loadOwnedCloudWorker(ownership: CloudRuntimeOwnership) {
   const granted = "grantedMemberId" in ownership
   if (granted) {
-    const [member] = await db.$primary.select({ userId: MemberTable.userId }).from(MemberTable).where(and(
+    if (env.features.deployment !== "cloud") return null
+    const [member] = await db.$primary.select({ id: MemberTable.id }).from(MemberTable).where(and(
       eq(MemberTable.id, ownership.grantedMemberId), eq(MemberTable.organizationId, ownership.organizationId),
       isNull(MemberTable.removedAt), eq(MemberTable.isSetupAgent, false),
     )).limit(1)
-    if (!member || !await organizationFeatureEnabled(ownership.organizationId, "computerGrants", { userId: member.userId ?? undefined })) return null
+    if (!member) return null
   }
   const ownershipPredicate = "userId" in ownership
     ? eq(WorkerTable.created_by_user_id, ownership.userId)
@@ -275,16 +277,16 @@ export async function probeCloudRuntimeSignedPreview(signedPreviewUrl: string) {
   }
 }
 
-function startDefaultWake(workerId: WorkerId) {
+function startDefaultWake(workerId: WorkerId, existingInstance?: WakeInput["existingInstance"]) {
   if (wakingWorkers.has(workerId)) return
   wakingWorkers.add(workerId)
-  void wakeCloudWorker(workerId).catch(() => undefined).finally(() => wakingWorkers.delete(workerId))
+  void wakeCloudWorker(workerId, { existingInstance }).catch(() => undefined).finally(() => wakingWorkers.delete(workerId))
 }
 
-function startDefaultRecovery(workerId: WorkerId) {
+function startDefaultRecovery(workerId: WorkerId, existingInstance?: WakeInput["existingInstance"]) {
   if (wakingWorkers.has(workerId)) return
   wakingWorkers.add(workerId)
-  void recoverClaimedCloudWorker(workerId).catch(() => undefined).finally(() => wakingWorkers.delete(workerId))
+  void recoverClaimedCloudWorker(workerId, { existingInstance }).catch(() => undefined).finally(() => wakingWorkers.delete(workerId))
 }
 
 function cachedPreviewIsHealthy(workerId: WorkerId, url: string, now: number) {
@@ -601,16 +603,26 @@ export async function resolveCloudRuntimeAccess(
   if (!worker) return { status: "missing" }
 
   const store = options.store ?? databaseCloudRuntimeStore
+  if (options.passive) {
+    if (worker.status !== "healthy") return { status: "missing" }
+    const record = await (options.getSandboxRecord ?? (id => cloudRuntimeStore().get(id)))(worker.id)
+    if (!record || record.endpointExpiresAt.getTime() <= (options.now ?? Date.now)()) return { status: "missing" }
+    const tokens = await store.getActiveTokens(worker.id)
+    const clientToken = tokenByScope(tokens, "client")
+    const hostToken = tokenByScope(tokens, "host")
+    if (!clientToken || !hostToken) return { status: "missing" }
+    return { status: "ready", workerId: worker.id, url: record.endpointUrl, expiresAt: record.endpointExpiresAt, clientToken, hostToken }
+  }
   const state = await resolveCloudRuntimeState({ worker, organizationId: ownership.organizationId }, {
     refreshSignedPreview: options.refreshSignedPreview ?? ((workerId) => getCloudRuntime().refreshEndpoint(workerId)),
     getSandboxRecord: options.getSandboxRecord ?? ((workerId) => cloudRuntimeStore().get(workerId)),
     inspectSandbox: options.inspectSandbox ?? ((workerId) => getCloudRuntime().inspect(workerId)),
     probeSignedPreview: options.probeSignedPreview ?? probeCloudRuntimeSignedPreview,
-    startWake: options.startWake ?? startDefaultWake,
-    startRecovery: options.startRecovery ?? startDefaultRecovery,
+    startWake: options.startWake ?? (id => startDefaultWake(id, options.existingInstance)),
+    startRecovery: options.startRecovery ?? (id => startDefaultRecovery(id, options.existingInstance)),
     store,
     now: options.now ?? Date.now,
-    currentImageVersion: options.currentImageVersion,
+    currentImageVersion: options.existingInstance ? () => null : options.currentImageVersion,
     forceFailedRecovery: options.forceFailedRecovery,
     probeActivity: options.probeActivity,
     unreachableGraceMs: options.unreachableGraceMs,

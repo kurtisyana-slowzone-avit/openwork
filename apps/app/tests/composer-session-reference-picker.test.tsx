@@ -4,19 +4,22 @@ import { GlobalRegistrator } from "@happy-dom/global-registrator";
 const ownsDom = !GlobalRegistrator.isRegistered;
 if (ownsDom) GlobalRegistrator.register({ url: "http://localhost/" });
 
+// The composer's import graph reaches Lexical through a cycle; load it first.
+const lexical = await import("lexical");
+await import("@lexical/react/LexicalComposer.js");
+const modelSelect = { ...await import("../src/components/model-select") };
+const connections = { ...await import("../src/react-app/domains/connections/use-org-mcp-connections") };
 type ModelControls = Parameters<typeof import("../src/components/model-select")["ModelSelect"]>[0];
 let capturedModelControls: ModelControls | null = null;
-mock.module("../src/components/model-select", () => ({ ModelSelect: (props: ModelControls) => {
+mock.module("../src/components/model-select", () => ({ ...modelSelect, ModelSelect: (props: ModelControls) => {
   capturedModelControls = props;
   return null;
 } }));
 mock.module("../src/react-app/domains/connections/use-org-mcp-connections", () => ({
+  ...connections,
   useOrgMcpConnections: () => ({ connections: [], loading: false, refresh: () => {} }),
 }));
 
-// The composer's import graph reaches Lexical through a cycle; load it first.
-await import("lexical");
-await import("@lexical/react/LexicalComposer.js");
 const { act, useState } = await import("react");
 const { createRoot } = await import("react-dom/client");
 const { QueryClient, QueryClientProvider } = await import("@tanstack/react-query");
@@ -24,11 +27,19 @@ const { ReactSessionComposer } = await import("../src/react-app/domains/session/
 const { SessionReferenceProvider } = await import("../src/components/chat/session-reference-context");
 const { SessionReferenceChip } = await import("../src/components/chat/composer-pill");
 const { SessionExtensionsProvider } = await import("../src/react-app/kernel/session-extensions");
+const { CloudEngineCatalogContext } = await import("../src/react-app/kernel/cloud-catalog-state");
+type EngineCatalog = import("../src/react-app/kernel/cloud-catalog-state").CloudCatalogControls;
 type Inventory = import("../src/components/chat/session-reference").SessionReferenceInventory;
 type ComposerProps = Parameters<typeof ReactSessionComposer>[0];
 type SessionExtensions = Parameters<typeof SessionExtensionsProvider>[0]["value"];
+const previousAct = Reflect.get(globalThis, "IS_REACT_ACT_ENVIRONMENT");
 Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true);
-afterAll(async () => { if (ownsDom) await GlobalRegistrator.unregister(); });
+afterAll(async () => {
+  mock.module("../src/components/model-select", () => modelSelect);
+  mock.module("../src/react-app/domains/connections/use-org-mcp-connections", () => connections);
+  Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", previousAct);
+  if (ownsDom) await GlobalRegistrator.unregister();
+});
 
 const frame = () => new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
 const settle = async () => { await act(async () => { await frame(); await frame(); await frame(); }); };
@@ -94,7 +105,7 @@ function composerProps(draft: string, onDraftChange: (value: string) => void, on
   };
 }
 
-async function mountComposer(initial = "", overrides: Partial<ComposerProps> = {}, mentionableAgents?: SessionExtensions["mentionableAgents"]) {
+async function mountComposer(initial = "", overrides: Partial<ComposerProps> = {}, mentionableAgents?: SessionExtensions["mentionableAgents"], engineCatalog: EngineCatalog | null = null) {
   const host = document.createElement("div");
   document.body.append(host);
   const drafts: string[] = [];
@@ -124,7 +135,9 @@ async function mountComposer(initial = "", overrides: Partial<ComposerProps> = {
       <QueryClientProvider client={new QueryClient()}>
         <SessionExtensionsProvider value={extensions}>
           <SessionReferenceProvider inventories={inventories} onOpenReference={(reference) => opened.push(reference.sessionId)}>
-            <ReactSessionComposer {...composerProps(draft, (value) => { current = value; drafts.push(value); setDraft(value); }, () => sent.push(current))} {...overrides} />
+            <CloudEngineCatalogContext.Provider value={engineCatalog}>
+              <ReactSessionComposer {...composerProps(draft, (value) => { current = value; drafts.push(value); setDraft(value); }, () => sent.push(current))} {...overrides} />
+            </CloudEngineCatalogContext.Provider>
           </SessionReferenceProvider>
         </SessionExtensionsProvider>
       </QueryClientProvider>
@@ -151,6 +164,17 @@ async function mountComposer(initial = "", overrides: Partial<ComposerProps> = {
 async function press(editor: HTMLElement, key: string) {
   await act(async () => {
     editor.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+  });
+  await settle();
+}
+
+async function paste(editor: HTMLElement, text: string) {
+  const clipboardData = new DataTransfer();
+  clipboardData.setData("text/plain", text);
+  await act(async () => {
+    editor.focus();
+    lexical.getNearestEditorFromDOMNode(editor)?.update(() => { lexical.$getRoot().selectEnd(); }, { discrete: true });
+    editor.dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
   });
   await settle();
 }
@@ -222,6 +246,86 @@ test("Enter sends prose after a file name instead of inserting a file chip", asy
   await press(view.editor, "Enter");
   expect(view.sent).toEqual(["@weekly-notes.txt please summarise"]);
   await act(async () => { view.root.unmount(); });
+});
+
+const reportSkill = {
+  name: "Weekly report", trigger: "weekly-report", path: "", origin: "openwork-connect" as const,
+  marketplaceName: "Library", connectCapabilityName: "plugin:reports:weekly",
+};
+
+test("pasting a slash skill before opening the picker sends the same skill with the following instructions", async () => {
+  const view = await mountComposer("", { listSkills: async () => [reportSkill] });
+  try {
+    await paste(view.editor, "/weekly-report summarize the December batch");
+    const expected = "[connect-skill weekly-report|Weekly report|Library|plugin:reports:weekly] summarize the December batch";
+    expect(view.draft()).toBe(expected);
+    expect(view.editor.querySelector("[data-composer-badge]")?.textContent).toBe("Weekly report");
+    await press(view.editor, "Enter");
+    expect(view.sent).toEqual([expected]);
+  } finally {
+    await act(async () => { view.root.unmount(); });
+  }
+});
+
+test("Enter after a paste waits for the local skill and preserves edits to its arguments", async () => {
+  const commands = Promise.withResolvers<Awaited<ReturnType<ComposerProps["listCommands"]>>>();
+  const view = await mountComposer("", { inlineSuggestions: true, listCommands: () => commands.promise });
+  try {
+    await paste(view.editor, "/weekly-report summarize");
+    await view.typeText(view.editor, " yesterday");
+    await press(view.editor, "Enter");
+    expect(view.sent).toEqual([]);
+    await act(async () => { commands.resolve([{ id: "weekly", name: "weekly-report", source: "skill" }]); });
+    await settle();
+    expect(view.sent).toEqual(["[skill weekly-report] summarize yesterday"]);
+  } finally {
+    await act(async () => { view.root.unmount(); });
+  }
+});
+
+test("a delayed skill lookup never sends changes made after pressing Enter", async () => {
+  const skills = Promise.withResolvers<typeof reportSkill[]>();
+  const view = await mountComposer("", { listSkills: () => skills.promise });
+  try {
+    await paste(view.editor, "/weekly-report summarize");
+    await press(view.editor, "Enter");
+    await view.typeText(view.editor, " today");
+    await act(async () => { skills.resolve([reportSkill]); });
+    await settle();
+    expect(view.sent).toEqual([]);
+    expect(view.draft()).toEndWith(" summarize today");
+  } finally {
+    await act(async () => { view.root.unmount(); });
+  }
+});
+
+test("an actual command keeps its arguments even when a skill has the same name", async () => {
+  const view = await mountComposer("", {
+    listCommands: async () => [{ id: "weekly", name: "weekly-report", source: "command" }],
+    listSkills: async () => [reportSkill],
+  });
+  try {
+    await paste(view.editor, "/weekly-report summarize this week");
+    expect(view.editor.querySelector("[data-composer-badge]")).toBeNull();
+    await press(view.editor, "Enter");
+    expect(view.sent).toEqual(["/weekly-report summarize this week"]);
+  } finally {
+    await act(async () => { view.root.unmount(); });
+  }
+});
+
+test("pasting just a skill leaves the same space for typing as picking it", async () => {
+  const view = await mountComposer("", {
+    inlineSuggestions: true,
+    listCommands: async () => [{ id: "weekly", name: "weekly-report", source: "skill" }],
+  });
+  try {
+    await paste(view.editor, "/weekly-report");
+    expect(view.draft()).toBe("[skill weekly-report] ");
+    expect(document.querySelector("[data-composer-suggestions]")).toBeNull();
+  } finally {
+    await act(async () => { view.root.unmount(); });
+  }
 });
 
 test("slash Escape applies to one trigger and Enter sends when the next trigger has no match", async () => {
@@ -347,6 +451,47 @@ test("model and effort edits wait for a session's bound model instead of editing
     expect(edits).toEqual(pending ? [] : ["effort:low", "model:launch-model"]);
     await act(async () => mounted.root.unmount());
     mounted.host.remove();
+  }
+});
+
+test.each([false, true])("passes the Cloud engine's model failure to the picker (existing chat: %s) without hiding computers", async (existing) => {
+  const catalog = {
+    cloudCatalogState: "error",
+    cloudCatalogMessage: "Couldn’t load models. Try again.",
+    onRetryCloudCatalog: noop,
+  } satisfies EngineCatalog;
+  const view = await mountComposer("Retained draft", {
+    sessionId: existing ? "ses_current" : undefined,
+    cloudModelCatalog: existing,
+    runModeControl: <button type="button" data-fixture-computer>Choose computer</button>,
+  }, undefined, catalog);
+  try {
+    expect(capturedModelControls).toMatchObject({ cloudCatalog: existing, ...catalog });
+    expect(view.host.querySelector("[data-fixture-computer]")).not.toBeNull();
+    expect(view.editor.textContent).toContain("Retained draft");
+  } finally {
+    await act(async () => { view.root.unmount(); });
+    view.host.remove();
+  }
+});
+
+test.each([
+  { sessionId: "ses_current", cloudCatalogOutage: true, allowed: true },
+  { sessionId: undefined, cloudCatalogOutage: true, allowed: false },
+  { sessionId: "ses_current", cloudCatalogOutage: false, allowed: false },
+])("a catalog failure permits only an existing chat during a temporary outage: %j", async ({ sessionId, cloudCatalogOutage, allowed }) => {
+  const catalog = { cloudCatalogState: "error", cloudCatalogOutage, onRetryCloudCatalog: noop } satisfies EngineCatalog;
+  const view = await mountComposer("", {
+    sessionId, selectedModel: { providerID: "openwork", modelID: "gwm_current" },
+  }, undefined, catalog);
+  try {
+    await view.typeText(view.editor, "Keep going");
+    await press(view.editor, "Enter");
+    expect(view.sent).toEqual(allowed ? ["Keep going"] : []);
+    expect(capturedModelControls).toMatchObject({ cloudCatalogState: "error", onRetryCloudCatalog: noop });
+  } finally {
+    await act(async () => { view.root.unmount(); });
+    view.host.remove();
   }
 });
 

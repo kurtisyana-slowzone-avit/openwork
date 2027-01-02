@@ -7,6 +7,8 @@ import { describeRoute } from "hono-openapi"
 import { z } from "zod"
 import { cloudHostingAvailable } from "../../capability-sources/cloud-hosting.js"
 import { db } from "../../db.js"
+import { callerOf } from "../../drives/connection.js"
+import { webWorkspace } from "../../drives/workspaces.js"
 import { env, type DenOrgMode } from "../../env.js"
 import { orgMemberRoute } from "../../middleware/index.js"
 import { jsonResponse, notFoundSchema, unauthorizedSchema } from "../../openapi.js"
@@ -566,6 +568,9 @@ async function resolveCloudInstanceForMember(input: {
     continueProvisioning: input.continueProvisioning,
     store: input.store,
   })
+  if (input.payload.features?.personalDrives) {
+    await webWorkspace(callerOf(input.payload), worker.id, worker.name).catch(() => logger.warn("drive_workspace_unavailable"))
+  }
   const instance = await resolveCloudRuntimeState({
     worker,
     organizationId: input.payload.organization.id,
@@ -666,6 +671,7 @@ async function requestCloudInstanceUpdate(input: {
 }
 
 async function resolveCloudInstanceForGateway(input: {
+  passive: boolean
   payload: NonNullable<OrgRouteVariables["organizationContext"]>
   user: CloudRouteUser
   continueProvisioning: typeof continueCloudProvisioning
@@ -688,7 +694,10 @@ async function resolveCloudInstanceForGateway(input: {
     organizationId: input.payload.organization.id,
     userId: input.user.id,
   }, {
-    loadWorker: async () => input.ensureWorker({
+    passive: input.passive,
+    loadWorker: async () => input.passive
+      ? getCloudWorker(input.payload.organization.id, input.user.id, input.store, { primary: true })
+      : input.ensureWorker({
       orgId: input.payload.organization.id,
       createdByUserId: input.user.id,
       name: CLOUD_INSTANCE_NAME,
@@ -722,6 +731,14 @@ async function resolveCloudInstanceForGateway(input: {
     }
   }
 
+  const ready = {
+    status: "ready" as const,
+    url: resolved.url,
+    clientToken: resolved.clientToken,
+    hostToken: resolved.hostToken,
+    expiresAt: resolved.expiresAt.toISOString(),
+  }
+  if (input.passive) return ready
   let providerSync: CloudGatewayInstanceResponse["providerSync"] | null = null
   try {
     const result = await input.materializeProviders({
@@ -744,14 +761,7 @@ async function resolveCloudInstanceForGateway(input: {
     })
   }
 
-  return {
-    status: "ready",
-    url: resolved.url,
-    clientToken: resolved.clientToken,
-    hostToken: resolved.hostToken,
-    expiresAt: resolved.expiresAt.toISOString(),
-    ...(providerSync ? { providerSync } : {}),
-  }
+  return { ...ready, ...(providerSync ? { providerSync } : {}) }
 }
 
 export function registerCloudRoutes<T extends { Variables: OrgRouteVariables }>(
@@ -1003,6 +1013,7 @@ export function registerCloudRoutes<T extends { Variables: OrgRouteVariables }>(
       }
 
       const instance = await resolveCloudInstanceForGateway({
+        passive: c.req.header("x-openwork-gateway-passive") === "1",
         payload,
         user,
         continueProvisioning,

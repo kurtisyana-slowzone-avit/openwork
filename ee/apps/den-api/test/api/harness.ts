@@ -91,8 +91,14 @@ function mysqlPool(databaseUrl: string) {
   return client
 }
 
-async function createDatabase(): Promise<{ url: string; drop: () => Promise<void> }> {
+type LocalChatDatabase = { name: string; resume: boolean }
+
+async function createDatabase(localChat?: LocalChatDatabase): Promise<{ url: string; drop: () => Promise<void> }> {
   const base = mysqlBaseUrl()
+  if (localChat) {
+    if (base.hostname !== "127.0.0.1" || !/^den_local_chat_[a-f0-9]{32}$/.test(localChat.name)) throw new Error("Invalid local chat database")
+    if (localChat.resume) return { url: withDatabase(base, localChat.name), async drop() {} }
+  }
   const prefix = process.env.DEN_API_TEST_DATABASE_PREFIX || "den_api_test_"
   if (!/^[a-z0-9_-]{1,24}$/.test(prefix)) throw new Error("Invalid API test database prefix")
   const defaults = process.env.DEN_API_TEST_DATABASE_DEFAULTS || "utf8mb4"
@@ -105,7 +111,7 @@ async function createDatabase(): Promise<{ url: string; drop: () => Promise<void
   }
   if (collation && !Object.hasOwn(collations, collation)) throw new Error("Invalid API test database collation")
   const charsetClause = collation ? ` CHARACTER SET ${collations[collation]} COLLATE ${collation}` : defaults === "server" ? "" : " CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
-  const name = `${prefix}${process.pid}_${Date.now().toString(36)}_${randomBytes(4).toString("hex")}`
+  const name = localChat?.name ?? `${prefix}${process.pid}_${Date.now().toString(36)}_${randomBytes(4).toString("hex")}`
   const root = mysqlPool(withDatabase(base, "mysql"))
   const [statements] = await Promise.all([
     schemaStatements(),
@@ -129,7 +135,7 @@ async function createDatabase(): Promise<{ url: string; drop: () => Promise<void
         for (const row of values) if (isRecord(row)) records.push(row)
         return records
       },
-    })
+    }, { writersStopped: true })
   } finally {
     await target.end()
   }
@@ -137,7 +143,7 @@ async function createDatabase(): Promise<{ url: string; drop: () => Promise<void
     url,
     async drop() {
       try {
-        await root.query(`DROP DATABASE IF EXISTS \`${name}\``)
+        if (!localChat) await root.query(`DROP DATABASE IF EXISTS \`${name}\``)
       } finally {
         await root.end()
       }
@@ -258,13 +264,13 @@ export async function startFakeHttpServer(handler: FakeHandler): Promise<{ url: 
   }
 }
 
-export type FakeMcpTool = { name: string; description: string; text: string; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } }
+export type FakeMcpTool = { name: string; description: string; text: string; inputSchema?: Record<string, Json>; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } }
 export type WireEntry = { path: string; rpcMethod: string; authorization: string; status: number; sessionId?: string }
 export type FakeMcpDecision = { reply: true } | { reply: false; status: number; headers?: Record<string, string>; body?: string }
 
 export async function startFakeMcpServer(options: {
   tools: FakeMcpTool[]
-  decide?: (entry: { path: string; rpcMethod: string; authorization: string; rpcId: Json }) => FakeMcpDecision
+  decide?: (entry: { path: string; rpcMethod: string; authorization: string; rpcId: Json; params: Json }) => FakeMcpDecision
   toolResult?: (entry: { path: string; authorization: string; tool: string }) => { isError: boolean; text: string }
 }) {
   const wire: WireEntry[] = []
@@ -284,7 +290,7 @@ export async function startFakeMcpServer(options: {
     const sessionId = rpcMethod === "initialize"
       ? randomBytes(16).toString("hex")
       : typeof sessionHeader === "string" ? sessionHeader : undefined
-    const decision = options.decide?.({ path, rpcMethod, authorization, rpcId }) ?? { reply: true }
+    const decision = options.decide?.({ path, rpcMethod, authorization, rpcId, params }) ?? { reply: true }
     if (!decision.reply) {
       wire.push({ path, rpcMethod, authorization, status: decision.status, sessionId })
       response.writeHead(decision.status, decision.headers ?? {}).end(decision.body ?? "")
@@ -305,7 +311,7 @@ export async function startFakeMcpServer(options: {
       const requested = field(params, "protocolVersion")
       result = { protocolVersion: typeof requested === "string" ? requested : "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fake-mcp", version: "1.0.0" } }
     } else if (rpcMethod === "tools/list") {
-      result = { tools: options.tools.map((tool) => ({ name: tool.name, description: tool.description, inputSchema: { type: "object", properties: {} }, ...(tool.annotations ? { annotations: tool.annotations } : {}) })) }
+      result = { tools: options.tools.map((tool) => ({ name: tool.name, description: tool.description, inputSchema: tool.inputSchema ?? { type: "object", properties: {} }, ...(tool.annotations ? { annotations: tool.annotations } : {}) })) }
     } else if (rpcMethod === "tools/call") {
       const tool = String(field(params, "name"))
       const found = options.tools.find((entry) => entry.name === tool)
@@ -327,8 +333,12 @@ export async function startFakeOAuthMcpServer(options: { responseIssuer?: boolea
   const scopesSupported = options.challengeScopes ?? ["mcp:read"]
   const requests: { method: string; path: string }[] = []
   let refusal: { status: number; body: Json } | null = null
+  let includeRefreshToken = true
   const issued = new Set<string>()
+  const expired = new Set<string>()
   const codes = new Set<string>()
+  const registeredRedirects = new Map<string, string[]>()
+  const forgottenClients = new Set<string>()
   let counter = 0
   let issuer = ""
   const json = (response: ServerResponse, status: number, body: Json, headers: Record<string, string> = {}): void => {
@@ -359,12 +369,15 @@ export async function startFakeOAuthMcpServer(options: { responseIssuer?: boolea
     if (url.pathname === "/register" && request.method === "POST") {
       const body = parseJson(raw)
       counter += 1
+      registeredRedirects.set(`fake-client-${counter}`, strings(field(body, "redirect_uris")))
       json(response, 201, { client_id: `fake-client-${counter}`, client_id_issued_at: Math.floor(Date.now() / 1000), redirect_uris: field(body, "redirect_uris") === undefined ? [] : parseJson(JSON.stringify(field(body, "redirect_uris"))), token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"], response_types: ["code"] })
       return
     }
     if (url.pathname === "/authorize" && request.method === "GET") {
       const redirectUri = url.searchParams.get("redirect_uri")
       if (!redirectUri) return json(response, 400, { error: "invalid_request" })
+      const registered = registeredRedirects.get(url.searchParams.get("client_id") ?? "")
+      if (registered && !registered.includes(redirectUri)) return json(response, 400, { error: "invalid_request", error_description: "redirect_uri is not registered" })
       counter += 1
       const code = `fake-code-${counter}`
       codes.add(code)
@@ -378,16 +391,18 @@ export async function startFakeOAuthMcpServer(options: { responseIssuer?: boolea
     }
     if (url.pathname === "/token" && request.method === "POST") {
       const form = new URLSearchParams(raw)
+      if (forgottenClients.has(form.get("client_id") ?? "")) return json(response, 401, { error: "invalid_client", error_description: "Client not found" })
       const code = form.get("code") ?? ""
       if (form.get("grant_type") === "authorization_code" && !codes.delete(code)) return json(response, 400, { error: "invalid_grant" })
       counter += 1
       const token = `fake-access-${counter}`
       issued.add(token)
-      json(response, 200, { access_token: token, token_type: "Bearer", expires_in: 3600, refresh_token: `fake-refresh-${counter}`, scope: "mcp:read" })
+      json(response, 200, { access_token: token, token_type: "Bearer", expires_in: 3600, ...(includeRefreshToken ? { refresh_token: `fake-refresh-${counter}` } : {}), scope: "mcp:read" })
       return
     }
     if (url.pathname === "/mcp") {
       const bearer = (request.headers.authorization ?? "").replace(/^Bearer /, "")
+      if (expired.has(bearer)) return json(response, 403, { error: "API token has expired or the request contains an invalid API token" })
       if (!issued.has(bearer)) {
         const scope = options.challengeScopes ? `, scope="${options.challengeScopes.join(" ")}"` : ""
         response.writeHead(401, { "www-authenticate": `Bearer resource_metadata="${issuer}/.well-known/oauth-protected-resource"${scope}` }).end()
@@ -417,6 +432,19 @@ export async function startFakeOAuthMcpServer(options: { responseIssuer?: boolea
     refuseMcp(answer: { status: number; body: Json } | null) {
       refusal = answer
     },
+    expireAccessToken(token: string) {
+      if (!issued.has(token)) throw new Error("fake server did not issue this token")
+      expired.add(token)
+    },
+    omitRefreshToken() {
+      includeRefreshToken = false
+    },
+    forgetClientsAndGrants() {
+      for (const clientId of registeredRedirects.keys()) forgottenClients.add(clientId)
+      registeredRedirects.clear()
+      issued.clear()
+    },
+    registeredRedirectUris: () => [...registeredRedirects.values()].flat(),
   }
 }
 
@@ -424,10 +452,10 @@ export type McpToolResult = { status: number; isError: boolean; rpcError: Json; 
 
 export type Den = Awaited<ReturnType<typeof bootDen>>
 
-export async function bootDen(options: { env?: Record<string, string>; productionLike?: boolean; http?: boolean } = {}) {
+export async function bootDen(options: { env?: Record<string, string>; productionLike?: boolean; http?: boolean; localChatDatabase?: LocalChatDatabase } = {}) {
   const stamp = `${Date.now().toString(36)}${randomBytes(3).toString("hex")}`
   const platformAdminEmail = `platform-admin+${stamp}@example.test`
-  const database = await createDatabase()
+  const database = await createDatabase(options.localChatDatabase)
   const transactionsOnly = options.productionLike === undefined && process.env.DEN_API_TEST_PRODUCTION_LIKE === "transactions"
   const productionLike = transactionsOnly || (options.productionLike ?? process.env.DEN_API_TEST_PRODUCTION_LIKE === "1")
   const readUser = productionLike && !transactionsOnly ? await createReadUser() : null
@@ -555,9 +583,12 @@ export async function bootDen(options: { env?: Record<string, string>; productio
     return text(field(issued.body, "token"), `MCP token for ${session.email} (${summary(issued)})`)
   }
 
-  async function callMcpTool(token: string, name: string, args: Record<string, unknown>): Promise<McpToolResult> {
-    const response = await request(token, "POST", "/mcp/agent", {
-      headers: { accept: "application/json, text/event-stream" },
+  async function callMcpTool(
+    token: string, name: string, args: Record<string, unknown>, headers?: Record<string, string>,
+    endpoint: "/mcp/agent" | "/mcp/agent-chat" = "/mcp/agent",
+  ): Promise<McpToolResult> {
+    const response = await request(token, "POST", endpoint, {
+      headers: { accept: "application/json, text/event-stream", ...headers },
       body: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } },
     })
     const line = response.text.split("\n").find((entry) => entry.startsWith("data:"))
@@ -620,6 +651,8 @@ export async function bootDen(options: { env?: Record<string, string>; productio
       if (server) await new Promise<void>((resolve, reject) => {
         server.close((error) => error ? reject(error) : resolve())
       })
+      const { auth } = await import("../../src/auth.js")
+      await auth.$context
       const { client, readClient } = await import("../../src/db.js")
       if (readClient && "getConnection" in readClient) await readClient.end().catch(() => undefined)
       if ("getConnection" in client) await client.end().catch(() => undefined)

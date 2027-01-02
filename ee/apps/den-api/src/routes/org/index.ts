@@ -3,7 +3,10 @@ import type { RequestIdVariables } from "hono/request-id"
 import { delegatedRoute } from "../../middleware/index.js"
 import { registerOrgActivityRoutes } from "./activity.js"
 import { registerOrgAgentPermissionRoutes } from "./agent-permissions.js"
+import { registerOrgExtensionRoutes } from "./extensions.js"
+import { registerOrgModuleRoutes } from "./modules.js"
 import { registerOrgDefaultModelRoutes } from "./default-model.js"
+import { registerOrgModelPreferenceRoutes } from "./model-preferences.js"
 import { registerOrgAutoRouterRoutes } from "./auto-router.js"
 import { registerOrgPromptRoutes } from "./prompts.js"
 import { registerOrgApiKeyRoutes } from "./api-keys.js"
@@ -18,6 +21,7 @@ import { LEGACY_ORG_PROXY_HEADER } from "../../middleware/user-organizations.js"
 import type { OrgRouteVariables } from "./shared.js"
 import { registerCloudCodingRoutes } from "./cloud-coding.js"
 import { registerCloudCodingApprovalRoutes } from "./cloud-coding-approvals.js"
+import { registerDriveRoutes } from "./drive.js"
 import { registerOrgCoreRoutes } from "./core.js"
 import { registerOrgConfigBlobRoutes } from "./config-blobs.js"
 import { registerOrgServiceReadinessRoutes } from "./service-readiness.js"
@@ -48,8 +52,10 @@ import { registerOrgRemoteDeviceRoutes } from "./remote-devices.js"
 import { registerOrgLlmProviderRoutes } from "./llm-providers.js"
 import { registerOrgMemberRoutes } from "./members.js"
 import { registerOrgPermissionRoutes } from "./permissions.js"
+import { registerConnectorAccessRequestRoutes } from "./connector-access-requests.js"
 import { registerMcpConnectionRoutes } from "./mcp-connections.js"
 import { registerMicrosoft365Routes } from "./microsoft-365.js"
+import { registerSlackUploadRoutes } from "./slack-uploads.js"
 import { registerOAuthProviderRoutes } from "./oauth-providers.js"
 import { registerPluginArchRoutes } from "./plugin-system/routes.js"
 import { registerOrgScimRoutes } from "./scim.js"
@@ -57,9 +63,11 @@ import { registerOrgSsoRoutes } from "./sso.js"
 import { registerOrgResourceRoutes } from "./resources.js"
 import { registerOrgTeamRoutes } from "./teams.js"
 import { registerOrgWebOriginRoutes } from "./web-origins.js"
+import { registerOrgSandboxLinkRoutes } from "./sandbox-link.js"
 import { registerOrgWorkbotReadinessRoutes } from "./workbot-readiness.js"
 import { registerOrgWorkbotSettingsRoutes } from "./workbot-settings.js"
 import { registerOrgWorkbotTeamSettingsRoutes } from "./workbot-team-settings.js"
+import { registerGatewayIpNotifications } from "./gateway-ip-notifications.js"
 import { registerOrgAutomationSettingsRoutes } from "./automation-settings.js"
 import { registerOrgRemoteSessionSettingsRoutes } from "./remote-session-settings.js"
 import { registerOrgGatewayApiKeyRoutes } from "./gateway-api-keys.js"
@@ -94,6 +102,7 @@ function extractLegacyOrgProxyTarget(pathname: string) {
 
 export function registerOrgRoutes<T extends { Variables: OrgRouteVariables & RequestIdVariables }>(app: Hono<T>) {
   registerOrgCoreRoutes(app)
+  registerDriveRoutes(app)
   registerCloudCodingRoutes(app)
   registerCloudCodingApprovalRoutes(app)
   registerOrgServiceReadinessRoutes(app)
@@ -115,6 +124,8 @@ export function registerOrgRoutes<T extends { Variables: OrgRouteVariables & Req
   registerOrgDesktopPolicyRoutes(app)
   registerOrgConfigBlobRoutes(app)
   registerOrgAgentPermissionRoutes(app)
+  registerOrgModuleRoutes(app)
+  registerOrgExtensionRoutes(app)
   registerOrgInferenceRoutes(app)
   registerModelsAnalyticsRoutes(app)
   registerLibraryUsageRoutes(app)
@@ -140,17 +151,22 @@ export function registerOrgRoutes<T extends { Variables: OrgRouteVariables & Req
   registerOAuthProviderRoutes(app)
   registerGoogleWorkspaceRoutes(app)
   registerMicrosoft365Routes(app)
+  registerSlackUploadRoutes(app)
+  registerConnectorAccessRequestRoutes(app)
   registerMcpConnectionRoutes(app)
   registerPluginArchRoutes(app)
   registerOrgResourceRoutes(app)
   registerOrgTeamRoutes(app)
   registerOrgWebOriginRoutes(app)
   registerOrgWorkbotSettingsRoutes(app)
+  registerOrgSandboxLinkRoutes(app)
   registerOrgWorkbotTeamSettingsRoutes(app)
+  registerGatewayIpNotifications(app)
   registerOrgAutomationSettingsRoutes(app)
   registerOrgRemoteSessionSettingsRoutes(app)
   registerOrgWorkbotReadinessRoutes(app)
   registerOrgDefaultModelRoutes(app)
+  registerOrgModelPreferenceRoutes(app)
   registerOrgAutoRouterRoutes(app)
   registerOrgPromptRoutes(app)
   registerOrgSecretRoutes(app)

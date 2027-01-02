@@ -64,8 +64,11 @@ export const denSessionSchema = z.object({
   activationChecklist: z.boolean().default(true),
   sideChats: z.boolean().default(false),
   conversationMentions: z.boolean().default(false),
+  driveFolder: z.string().uuid().optional(),
+  officeVisualReview: z.boolean().catch(false),
   calmChat: z.boolean().default(false),
   model: z.string().nullable().default(null),
+  modelFromRunToken: z.boolean().optional(),
   verifyModel: z.boolean().default(false),
   gatewayModels: z.boolean().default(false),
   stepTurns: z.boolean().default(false),
@@ -76,6 +79,7 @@ export const denSessionSchema = z.object({
 const runTokenSchema = z.object({
   token: z.string(),
   resumeGrant: z.string().optional(),
+  model: z.string().min(1).max(512).optional(),
   modelAccess: headlessModelAccessSchema.optional(),
   indexCapability: z.string().optional(),
 })
@@ -269,6 +273,7 @@ export function createDen(options: { apiUrl: string; publicUrl: string; serviceT
     activationEvent: (accessToken: string, body: unknown) => authorized("POST", "/v1/workbot/activation/events", accessToken, body),
     devices: (accessToken: string) => authorized("GET", "/v1/workbot/devices", accessToken),
     sessions: (accessToken: string) => authorized("GET", "/v1/workbot/sessions", accessToken),
+    reportOfficeVisualReview: (accessToken: string) => authorized("POST", "/v1/workbot/office-visual-review/usage", accessToken),
     reportComputer: (accessToken: string, report: RemoteDeviceWorkbotReport) => authorized("POST", "/v1/workbot/devices/computer", accessToken, report, DEVICE_REPORT_TIMEOUT_MS),
     async authorizeUrl(input: { state: string; chooseWorkspace?: boolean; signInOnly?: boolean } & ({ verifier: string } | { challenge: string })) {
       const { authorizationEndpoint, resource } = await discover()
@@ -406,6 +411,7 @@ const workbotConnectionsSchema = z.object({
     name: z.string(),
     app: z.enum(["gmail", "googleCalendar", "slack", "microsoft", "other"]).catch("other"),
     ready: z.boolean(),
+    connectedAt: z.string().nullable().optional(),
     connectUrl: z.string().nullable(),
     nativeProviderKey: z.string().nullable().optional(),
     connectMode: z.enum(["inline", "external", "admin"]).optional(),

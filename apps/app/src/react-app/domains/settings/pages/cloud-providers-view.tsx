@@ -8,8 +8,10 @@ import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { t } from "@/i18n";
 import { GatewayConnectRow } from "./ai-view";
+import { credentialIssues } from "./gateway-credential-issues";
+import { providerProblemLabel } from "@/react-app/kernel/model-display";
 import { ProviderIcon } from "../../../design-system/provider-icon";
-import { cleanProviderSlug, formatGatewayModelPreview } from "./provider-rows";
+import { cleanProviderSlug, formatGatewayModelPreview, ProviderHeading, ProviderSection } from "./provider-rows";
 import { useCloudSession } from "@/react-app/domains/settings/cloud/cloud-session-provider";
 import {
   CloudProvidersSection,
@@ -80,6 +82,7 @@ export type CloudProvidersViewProps = {
   cloudOrgProviders: DenOrgLlmProvider[];
   connectCloudProvider: (cloudProviderId: string) => Promise<string | void>;
   embedded?: boolean;
+  audience?: boolean;
   importedCloudProviders: Record<string, CloudImportedProvider>;
   importsUnavailable: boolean;
   lastSyncError: Record<string, CloudProviderSyncError>;
@@ -89,12 +92,16 @@ export type CloudProvidersViewProps = {
   runCloudProviderSync: (reason: "manual") => Promise<unknown>;
   serverSync: CloudProviderServerSyncState | null;
   liveGatewayProviders?: readonly LiveGatewayProvider[] | null;
+  renderProviderQuota?: (connectionId: string) => React.ReactNode;
   liveGatewaySyncedAt?: number | null;
   gatewayConnectProviders?: GatewayConnectProvider[];
+  credentialHealthEnabled?: boolean;
   connectingGatewayProviderId?: string | null;
   onConnectGatewayProvider?: (provider: GatewayConnectProvider) => void | Promise<void>;
   onCancelGatewayConnect?: () => void;
   onOpenDen?: () => void;
+  onManageGateway?: () => void;
+  onManageProvider?: (id: string) => void;
   onOpenModelConnections?: () => void;
   shareEmptyState?: OrganizationShareEmptyState;
   openWorkModelsToggle?: OpenWorkModelsToggle;
@@ -106,6 +113,7 @@ export function CloudProvidersView({
   cloudOrgProviders,
   connectCloudProvider,
   embedded = false,
+  audience = false,
   importedCloudProviders,
   importsUnavailable,
   lastSyncError,
@@ -115,12 +123,16 @@ export function CloudProvidersView({
   runCloudProviderSync,
   serverSync,
   liveGatewayProviders = null,
+  renderProviderQuota,
   liveGatewaySyncedAt,
   gatewayConnectProviders = [],
+  credentialHealthEnabled = false,
   connectingGatewayProviderId,
   onConnectGatewayProvider,
   onCancelGatewayConnect,
   onOpenDen,
+  onManageGateway,
+  onManageProvider,
   onOpenModelConnections,
   shareEmptyState,
   openWorkModelsToggle,
@@ -179,6 +191,7 @@ export function CloudProvidersView({
         name: provider.name,
         detail,
         metaId: provider.source === "openwork" ? "openwork" : cleanProviderSlug(provider.providerId),
+        modelCount: provider.models.length || undefined,
         access: providerAccessLabel(provider.access),
         credentialReady: provider.source === "openwork" || provider.hasApiKey || provider.hasMyCredential === true || Boolean(imported),
       };
@@ -194,7 +207,8 @@ export function CloudProvidersView({
         const health = providerHealth(provider.providerId);
         const status = resolveCloudProviderRowStatus({
           imported: true,
-          credentialHealth: isGateway && health !== "rejected" && provider.modelIds.length > 0 ? "verified" : health,
+          credentialHealth: isGateway && provider.modelIds.length > 0 && (health !== "rejected"
+            || (live && (credentialHealthEnabled || live.models.some(model => model.problem)))) ? "verified" : health,
           outOfSync: false,
           allowed: isProviderAllowedByDesktopPolicy({ providerId: provider.providerId, restrictToCloud, checkRestriction: checkDesktopAppRestriction }),
           importsUnavailable: !deliveredLive && importsUnavailable,
@@ -217,10 +231,15 @@ export function CloudProvidersView({
           sourceProviderId,
           name: provider.name,
           status,
+          issues: live && status === "connected" ? credentialIssues(live.models.map(model => ({
+            modelID: model.id, title: model.name, credentialSetName: model.credentialSetName,
+            problem: providerProblemLabel(model.problem), credentialOwner: model.credentialOwner,
+          }))) : undefined,
           detail: status === "blocked" ? t("den.cloud_provider_blocked") : isGateway
             ? `AI Gateway · ${formatGatewayModelPreview(modelNames) ?? "Organization credential"}`
             : "Managed in Den",
           metaId: cleanProviderSlug(sourceProviderId),
+          modelCount: isGateway ? modelCount : undefined,
           modelCountLabel: modelCount > 0 ? (modelCount === 1 ? "1 model" : `${modelCount} models`) : null,
           credentialReady: !isGateway || provider.modelIds.length > 0,
         };
@@ -263,6 +282,7 @@ export function CloudProvidersView({
   }, [
     runtimeWorkspaceId,
     healthEntries,
+    credentialHealthEnabled,
     checkDesktopAppRestriction,
     cloudOrgProviders,
     gatewayConnectProviders,
@@ -311,10 +331,14 @@ export function CloudProvidersView({
   }, [actionId, connectCloudProvider]);
 
   if (!isSignedIn) {
+    if (audience) return <ProviderSection scope="organization" audience className="space-y-3" labelledBy="ai-providers-organization">
+      <ProviderHeading scope="organization" audience id="ai-providers-organization" className="text-base font-medium">My organization</ProviderHeading>
+      <Button variant="outline" onClick={onOpenAccount}>Sign in to see your organization’s providers</Button>
+    </ProviderSection>;
     const notice = (
-      <section className="flex flex-col gap-3" aria-labelledby="ai-providers-organization">
+      <ProviderSection scope="organization" className="flex flex-col gap-3" labelledBy="ai-providers-organization">
         <div className="space-y-1">
-          <h2 id="ai-providers-organization" className="text-base font-medium text-dls-text">From your organization</h2>
+          <ProviderHeading scope="organization" id="ai-providers-organization" className="text-base font-medium text-dls-text">From your organization</ProviderHeading>
           <p className="text-sm text-muted-foreground">Providers your team pays for, delivered through the OpenWork Gateway. Nothing to set up on this device.</p>
         </div>
         <div className="flex flex-col gap-4 rounded-2xl border border-dashed border-dls-border px-5 py-5 sm:flex-row sm:items-center">
@@ -328,7 +352,7 @@ export function CloudProvidersView({
           </div>
           <Button variant="outline" className="shrink-0 self-start sm:self-center" onClick={onOpenAccount}>Sign in to OpenWork</Button>
         </div>
-      </section>
+      </ProviderSection>
     );
     return embedded ? notice : (
       <SettingsStack>
@@ -342,14 +366,19 @@ export function CloudProvidersView({
     && (liveGatewayProviders === null || rows.some((row) => row.status !== "blocked" && row.imported?.source !== "openwork_gateway"));
   const section = (
     <CloudProvidersSection
+      audience={audience}
+      renderProviderQuota={renderProviderQuota}
       actionError={actionError ?? (hasLegacyServerFailure ? "Could not verify providers with Den. Sync again to retry." : null)}
       actionId={actionId}
       busy={busy}
       rows={rows}
+      repairs={{ connectingGatewayProviderId, onConnectGatewayProvider, onCancelGatewayConnect }}
       waitingRows={waitingRows}
       onRefresh={syncNow}
       onRetry={retryProvider}
       onOpenDen={onOpenDen}
+      onManageGateway={onManageGateway}
+      onManageProvider={onManageProvider}
       onOpenModelConnections={onOpenModelConnections}
       shareEmptyState={shareEmptyState}
       lastVerifiedAt={liveGatewaySyncedAt ?? serverSync?.lastVerifiedAt}

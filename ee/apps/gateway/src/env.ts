@@ -24,6 +24,8 @@ const EnvSchema = z
     OPENAI_REALTIME_API_KEY: z.string().optional(),
     OPENAI_API_KEY: z.string().optional(),
     GATEWAY_ADMIN_TOKEN: z.string().optional(),
+    GATEWAY_MODEL_PROGRAM_GRANTS: z.string().optional(),
+    GATEWAY_MODEL_PROGRAM_PUBLIC_KEY: z.string().optional(),
     GATEWAY_UPSTREAM_TIMEOUT_MS: z.number().int().min(1000).max(24 * 60 * 60_000),
     GATEWAY_RESPONSE_START_MS: z.number().int().min(1000).max(24 * 60 * 60_000),
     GATEWAY_RESPONSE_HEARTBEAT_MS: z.number().int().min(1000).max(90000),
@@ -164,13 +166,15 @@ const planetscale: PlanetScaleCredentials | null =
       }
     : null;
 
+const upstreamTimeoutConfigured = process.env.GATEWAY_UPSTREAM_TIMEOUT_MS !== undefined || process.env.INFERENCE_UPSTREAM_TIMEOUT_MS !== undefined
+
 export const env = {
   freeAuto: readAutoConfig(process.env),
   gatewayEnabled: gatewayDeployment.enabled,
   upstreamTimeoutMs: parsed.GATEWAY_UPSTREAM_TIMEOUT_MS,
   port: parsed.PORT,
-  managedUpstreamTimeoutMs: process.env.GATEWAY_UPSTREAM_TIMEOUT_MS !== undefined || process.env.INFERENCE_UPSTREAM_TIMEOUT_MS !== undefined
-    ? parsed.GATEWAY_UPSTREAM_TIMEOUT_MS : 120000,
+  managedUpstreamTimeoutMs: upstreamTimeoutConfigured ? parsed.GATEWAY_UPSTREAM_TIMEOUT_MS : 120000,
+  persistentUpstreamTimeoutMs: upstreamTimeoutConfigured ? parsed.GATEWAY_UPSTREAM_TIMEOUT_MS : 24 * 60 * 60_000,
   streamIdleMs: parsed.GATEWAY_STREAM_IDLE_MS,
   responseStartMs: parsed.GATEWAY_RESPONSE_START_MS,
   responseHeartbeatMs: parsed.GATEWAY_RESPONSE_HEARTBEAT_MS,
@@ -187,6 +191,8 @@ export const env = {
   openRouterUpstreamUrl,
   openAiRealtimeApiKey: optionalString(parsed.OPENAI_REALTIME_API_KEY) ?? optionalString(parsed.OPENAI_API_KEY),
   adminToken: optionalString(parsed.GATEWAY_ADMIN_TOKEN),
+  modelProgramGrants: new Set(splitCsv(parsed.GATEWAY_MODEL_PROGRAM_GRANTS)),
+  modelProgramPublicKey: optionalString(parsed.GATEWAY_MODEL_PROGRAM_PUBLIC_KEY),
   webhookSecret: optionalString(parsed.GATEWAY_WEBHOOK_SECRET),
   creditsPerDollar: parseCreditsPerDollar(parsed.GATEWAY_CREDITS_PER_DOLLAR),
   features: parseFeatureEnvironment(process.env),

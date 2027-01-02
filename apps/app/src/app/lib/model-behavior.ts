@@ -1,7 +1,87 @@
-import type { ProviderListItem } from "../types";
-import type { ModelBehaviorOption } from "../types";
+import { nativeGatewayPinPrefix } from "@openwork/types/extensions";
+import { persistentModelSchema, type CloudChatTurn, type PersistentModel } from "@openwork/types/den/remote-sessions";
+import type { ModelBehaviorOption, ModelOption, ModelRef, PersistentTurn, ProviderListItem } from "../types";
 import { t } from "../../i18n";
 import { FAST_DEFAULT_VARIANT, FAST_VARIANT_PREFIX, fastVariantId } from "@openwork/types/cloud-model-fast";
+
+const groqClassifiers = new Set([
+  "meta-llama/llama-prompt-guard-2-22m",
+  "meta-llama/llama-prompt-guard-2-86m",
+  "meta-llama/llama-guard-4-12b",
+  "llama-guard-3-8b",
+]);
+
+export function isGroqClassifier(providerID: string, modelID: string) {
+  return providerID === "groq" && groqClassifiers.has(modelID);
+}
+
+export const persistentUnavailable = "This option is no longer available for this model. Choose another effort before sending.";
+export const isPersistentEffort = (value?: string | null) => value?.startsWith("ow_persist_") === true;
+const reserved = (value: string) => isPersistentEffort(value) || value.startsWith("ow_behavior_");
+export const reservedEffort = (value?: string | null) => {
+  const prefix = FAST_VARIANT_PREFIX + "variant/";
+  return !!value && reserved(value.startsWith(prefix) ? value.slice(prefix.length) : value);
+};
+
+export function persistentCapability(model: ProviderListItem["models"][string]): PersistentModel | undefined {
+  const entries = Object.entries(model.variants ?? {}).filter(([id]) => isPersistentEffort(id));
+  if (entries.length !== 1) return;
+  const [variant, settings] = entries[0];
+  if (settings.disabled || !("openworkPersistent" in settings)) return;
+  return persistentModelSchema.safeParse({ variant, pin: settings.openworkPersistent }).data;
+}
+
+export function behaviorCapabilities(model: ProviderListItem["models"][string]): PersistentModel[] {
+  return Object.entries(model.variants ?? {}).flatMap(([id, settings]) => {
+    if (!id.startsWith("ow_behavior_") || settings.disabled || !("openworkBehavior" in settings)) return [];
+    const choice = persistentModelSchema.safeParse(settings.openworkBehavior).data;
+    return choice?.variant === id && choice.behaviorId ? [choice] : [];
+  });
+}
+
+export function persistentMatches(grant: PersistentModel | undefined, capability: PersistentModel | undefined) {
+  return !!grant && grant.variant === capability?.variant && grant.pin === capability.pin && grant.behaviorId === capability.behaviorId;
+}
+
+export function supportsTurn(model: Pick<ModelOption, "persistent" | "behaviors"> | undefined, grant: PersistentModel) {
+  if (isPersistentEffort(grant.variant)) return !grant.behaviorId && persistentMatches(grant, model?.persistent);
+  const choices = model?.behaviors?.filter(item => item.variant === grant.variant);
+  return grant.variant.startsWith("ow_behavior_") && !!grant.behaviorId && choices?.length === 1 && persistentMatches(grant, choices[0]);
+}
+
+export function nativeGatewayTurn(model?: ModelOption): PersistentTurn | undefined {
+  const grant = model?.persistent;
+  if (!model || model.disabled || !grant?.pin.startsWith(nativeGatewayPinPrefix) || !isPersistentEffort(grant.variant) ||
+      !model.modelID.startsWith("gwm_") || (model.providerID !== "openwork" && !model.providerID.startsWith("ipr_"))) return;
+  return { ...grant, providerID: model.providerID, modelID: model.modelID, current: () => true };
+}
+
+export function persistentOption(
+  model: ModelOption | undefined, grant: (PersistentModel & { current(): boolean }) | undefined,
+): PersistentTurn | undefined {
+  if (!model || model.disabled || !grant || !supportsTurn(model, grant) || !grant.current()) return;
+  return { ...grant, providerID: model.providerID, modelID: model.modelID };
+}
+
+export function currentPersistentTurn(turn: PersistentTurn, model: ModelRef | null | undefined) {
+  return turn.current() && turn.modelID === model?.modelID && turn.providerID === model.providerID;
+}
+
+export function turnEffort(
+  model: ModelRef | null | undefined, saved: string | null | undefined, turn?: PersistentTurn,
+) {
+  if (!turn) return reservedEffort(saved) ? null : saved;
+  if (!currentPersistentTurn(turn, model)) throw new Error(persistentUnavailable);
+  return turn.variant;
+}
+
+export function cloudTurnEffort(model: CloudChatTurn["model"], turn: PersistentTurn, options: readonly ModelOption[]) {
+  const selected = options.find(item => item.providerID === model?.providerId && item.modelID === model.modelId);
+  if (!model || selected?.disabled || !supportsTurn(selected, turn)) throw new Error(persistentUnavailable);
+  const variant = turnEffort({ providerID: model.providerId, modelID: model.modelId }, null, turn);
+  if (!variant) throw new Error(persistentUnavailable);
+  return { ...model, variant };
+}
 
 type ProviderModel = ProviderListItem["models"][string];
 
@@ -13,6 +93,7 @@ const WELL_KNOWN_VARIANT_ORDER = [
   "high",
   "xhigh",
   "max",
+  "persistent",
 ] as const;
 
 function defaultBehaviorOption(): ModelBehaviorOption {
@@ -24,11 +105,11 @@ function defaultBehaviorOption(): ModelBehaviorOption {
 }
 
 export const normalizeModelBehaviorValue = (value: string | null) => {
-  return value?.trim() ? value : null;
+  return value?.trim() && !reservedEffort(value.trim()) ? value : null;
 };
 
 const getVariantKeys = (model: ProviderModel | undefined) => Object.entries(model?.variants ?? {})
-  .filter(([, value]) => value.disabled !== true).map(([key]) => key);
+  .filter(([key, value]) => !reservedEffort(key) && value.disabled !== true).map(([key]) => key);
 
 export const FAST_PRICING_WARNING = "Fast uses priority processing at higher pricing. Effort is unchanged.";
 
@@ -128,6 +209,7 @@ const getVariantDescription = (
   providerName?: string | null,
 ) => {
   const family = providerFamily(providerID, providerName);
+  if (key === "persistent") return "OpenCode starts each turn with a renewable budget of 24 hours. Model and tool usage may increase. Choose another effort to turn it off.";
   if (key === "none") return t("model_behavior.desc_none");
   if (key === "minimal") return t("model_behavior.desc_minimal");
   if (key === "low") return family === "google"

@@ -6,6 +6,7 @@ import { SYNTHETIC_SESSION_ERROR_MESSAGE_PREFIX } from "@/app/types";
 import { snapshotToUIMessages } from "../sync/usechat-adapter";
 import { applyRevertCursor } from "../sync/transcript-reconcile";
 import { applyHistorySourceChanges, reconcileHistoryRead, type LatestSessionHistory } from "./session-render-state";
+import { rememberHistoryPage } from "./history-page-cache";
 import type { OpeningHistoryWindow } from "./session-history";
 import { getSessionScrollState, useSessionScrollStore, type SessionHistoryPagePosition, type SessionScrollState } from "./scroll-store";
 
@@ -25,7 +26,7 @@ type PageScope = {
   hydrating: boolean;
   removed: Set<string>;
   expiredPositions: WeakSet<Page>;
-  request: (AbortController & { restore: boolean }) | null;
+  request: (AbortController & { direction: Direction | "restore" }) | null;
   failed: Direction | null;
   state: Pages | null;
   baseline: Map<string, UIMessage>;
@@ -37,6 +38,7 @@ type PageScope = {
   refreshPending: boolean;
 };
 const EMPTY: UIMessage[] = [];
+export const HISTORY_RETENTION_MS = 30 * 60_000;
 
 function nativeId(id: string) {
   const messageId = id.endsWith(":steps") ? id.slice(0, -6) : id;
@@ -85,6 +87,7 @@ export function mergeSessionHistoryPages(pages: readonly Page[], keep: (id: stri
 
 export async function readSessionHistoryPage(client: QueryClient, input: {
   queryKey: readonly unknown[];
+  ownerKey: readonly unknown[];
   signal: AbortSignal;
   sessionId: string;
   read: (signal: AbortSignal) => Promise<OpenworkSessionHistory>;
@@ -106,13 +109,14 @@ export async function readSessionHistoryPage(client: QueryClient, input: {
         return { snapshot, messages: snapshotToUIMessages(snapshot), source: EMPTY };
       },
       staleTime: 0,
-      gcTime: 15_000,
+      gcTime: HISTORY_RETENTION_MS,
       retry: false,
       structuralSharing: false,
       networkMode: "always",
     });
     input.signal.throwIfAborted();
     if (client.getQueryData<{ snapshot?: OpenworkSessionHistory }>(input.queryKey)?.snapshot !== result.snapshot) throw new CancelledError();
+    rememberHistoryPage(client, input.queryKey, input.ownerKey, result.snapshot);
     return result.snapshot;
   } finally { input.signal.removeEventListener("abort", cancel); }
 }
@@ -240,6 +244,8 @@ export function useSessionHistoryPages(input: {
     }
     if (scope.opening === opening) return;
     scope.opening = opening;
+    if ((scope.request?.direction === "latest" || scope.failed === "latest")
+      && opening.pagination.before !== undefined && !opening.session.revert) return;
     const before = opening.pagination.before ?? null;
     const state = scope.state;
     if (!state) {
@@ -294,7 +300,7 @@ export function useSessionHistoryPages(input: {
     const limit = newest.pagination.limit;
     const baseline = client.getQueryData<LatestSessionHistory>(historyKey)?.messages ?? EMPTY;
     const sourceBefore = new Map(readSource().map((message) => [message.id, message]));
-    const controller = Object.assign(new AbortController(), { restore: requestedDirection === "restore" });
+    const controller = Object.assign(new AbortController(), { direction: requestedDirection });
     scope.request = controller;
     scope.failed = null;
     setStatus({ scope, pending: true, failed: false });
@@ -302,7 +308,7 @@ export function useSessionHistoryPages(input: {
       const queryKey = [...pageKey, before, limit];
       let readSignal: AbortSignal | undefined;
       const snapshot = await readSessionHistoryPage(client, {
-        queryKey, signal: controller.signal, sessionId: input.sessionId,
+        queryKey, ownerKey: historyKey, signal: controller.signal, sessionId: input.sessionId,
         read: (signal) => {
           readSignal = signal;
           return input.readSnapshot(signal, { limit, ...(before === null ? {} : { before }) }, options);
@@ -462,7 +468,7 @@ export function useSessionHistoryPages(input: {
   const cancelRestore = useCallback(() => {
     if (!scope.active || currentScope.current !== scope || scope.restoreCancelled) return;
     scope.restoreCancelled = true;
-    if (scope.request?.restore) {
+    if (scope.request?.direction === "restore") {
       scope.request.abort();
       scope.request = null;
       setStatus({ scope, pending: false, failed: false });
@@ -491,6 +497,8 @@ export function useSessionHistoryPages(input: {
       && input.saved.mode === "manual" ? input.saved.geometry?.before ?? 0 : 0,
     trailingHeight: state && (state.pages.at(-1)?.pagination.before !== undefined || state.bridge.length > 0)
       ? Math.max(240, input.saved.geometry?.after ?? 0) : 0,
+    firstPageBefore: state?.pages[0].pagination.before ?? null,
+    lastPageBefore: state?.pages.at(-1)?.pagination.before ?? null,
     hasOlder: Boolean(state && state.pages[0].pagination.nextCursor !== null),
     hasNewer: Boolean(state && (state.pages.at(-1)?.pagination.before !== undefined || state.bridge.length > 0)),
     loading: status?.scope === scope && status.pending,

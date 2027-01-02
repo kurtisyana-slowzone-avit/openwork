@@ -1,14 +1,20 @@
 /** @jsxImportSource react */
-import { useEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ContextMenuOpenContext } from "@pierre/trees";
 import { FileTree, useFileTree, useFileTreeSearch } from "@pierre/trees/react";
 import { useQuery } from "@tanstack/react-query";
 import { RefreshCw, Search } from "lucide-react";
 
-import type { OpenworkServerClient, OpenworkWorkspaceCatalogEntry } from "@/app/lib/openwork-server";
+import type { OpenworkWorkspaceCatalogEntry } from "@/app/lib/openwork-server";
 import { Button } from "@/components/ui/button";
-import { useNativeContextMenu } from "@/components/ui/action-context-menu";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 import { cn } from "@/lib/utils";
+import { buildFileActions } from "@/components/ui/file-actions/build-file-actions";
+import { FileActionMenu } from "@/components/ui/file-actions/file-action-menu";
+import type { FileActionTarget } from "@/components/ui/file-actions/types";
+import { useFileActionEditorState } from "@/components/ui/file-actions/use-file-action-editor-state";
+import type { OpenTargetFileActionController } from "@/lib/target-provider";
+import type { ArtifactFileLister } from "./artifact-file-service";
 
 const TREE_CSS = `
   :host {
@@ -22,93 +28,103 @@ const TREE_CSS = `
   button[data-type='item'] { border-radius: 5px; }
 `;
 
-export type WorkspaceFileAction = {
-  id: string;
-  label: string;
-  run: (entry: OpenworkWorkspaceCatalogEntry) => void;
-};
-
 type WorkspaceFileTreeProps = {
-  client: OpenworkServerClient;
+  client: ArtifactFileLister;
   workspaceId: string;
   workspaceName: string;
   selectedPath: string;
   onOpenFile: (entry: OpenworkWorkspaceCatalogEntry) => void;
-  fileActions?: readonly WorkspaceFileAction[];
+  fileMenu?: { surface: "viewer-tree" | "working-folder-tree"; controller: OpenTargetFileActionController };
   className?: string;
 };
-
-function buildFileContextMenu(
-  entry: OpenworkWorkspaceCatalogEntry,
-  actions: readonly WorkspaceFileAction[],
-  close: () => void,
-) {
-  const menu = document.createElement("div");
-  menu.setAttribute("role", "menu");
-  menu.className = "bg-popover text-popover-foreground min-w-36 rounded-lg border border-border p-1 shadow-md";
-  for (const action of actions) {
-    const item = document.createElement("button");
-    item.type = "button";
-    item.setAttribute("role", "menuitem");
-    item.className = "hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent focus-visible:text-accent-foreground flex w-full items-center rounded-md px-2 py-1.5 text-start text-xs outline-none";
-    item.textContent = action.label;
-    item.addEventListener("click", () => {
-      close();
-      action.run(entry);
-    });
-    menu.appendChild(item);
-  }
-  return menu;
-}
 
 function treePath(entry: OpenworkWorkspaceCatalogEntry) {
   return entry.kind === "dir" ? `${entry.path}/` : entry.path;
 }
 
-export function WorkspaceFileTree({ client, workspaceId, workspaceName, selectedPath, onOpenFile, fileActions, className }: WorkspaceFileTreeProps) {
-  const showNativeMenu = useNativeContextMenu();
-  const showNativeMenuRef = useRef(showNativeMenu);
-  showNativeMenuRef.current = showNativeMenu;
+const NO_ENTRIES: OpenworkWorkspaceCatalogEntry[] = [];
+
+type TreeMenu = {
+  path: string;
+  target: FileActionTarget;
+  root: Node & ParentNode;
+  anchor: { contextElement: HTMLElement; getBoundingClientRect: () => DOMRect };
+  cleanup: () => void;
+  owner: object;
+  config: NonNullable<WorkspaceFileTreeProps["fileMenu"]>;
+  open: boolean;
+};
+
+export function WorkspaceFileTree({ client, workspaceId, workspaceName, selectedPath, onOpenFile, fileMenu, className }: WorkspaceFileTreeProps) {
   const query = useQuery({
-    queryKey: ["workspace-file-tree", workspaceId] as const,
+    queryKey: client.revision ? ["workspace-file-tree", workspaceId, client.revision] as const : fileMenu
+      ? ["workspace-file-tree", workspaceId, fileMenu.controller.runtime.runtimeKey] as const
+      : ["workspace-file-tree", workspaceId] as const,
     queryFn: () => client.listWorkspaceFiles(workspaceId),
+    ...(client.retry === undefined ? {} : { retry: client.retry }),
     staleTime: 30_000,
     refetchOnWindowFocus: false,
+    ...(client.revision ? { gcTime: 0, refetchOnReconnect: false } : {}),
   });
-  const entries = query.data?.items ?? [];
+  const entries = query.data?.items ?? NO_ENTRIES;
   const entriesByPath = useMemo(() => new Map(entries.map((entry) => [entry.path, entry])), [entries]);
   const entriesByPathRef = useRef(entriesByPath);
   entriesByPathRef.current = entriesByPath;
-  const fileActionsRef = useRef(fileActions);
-  fileActionsRef.current = fileActions;
   const onOpenFileRef = useRef(onOpenFile);
   onOpenFileRef.current = onOpenFile;
   const paths = useMemo(() => entries.map(treePath), [entries]);
+  const enabled = Boolean(fileMenu);
+  const owner = useMemo(() => ({}), [workspaceId, selectedPath, paths, enabled, query.isError, fileMenu?.controller.runtime.runtimeKey]);
+  const [menu, setMenu] = useState<TreeMenu>();
+  const removeScrollListener = useRef<() => void>(undefined);
+  const closeReason = useRef<string>(undefined);
+  const syncingSelection = useRef(false);
+  const openMenu = useRef<(entry: OpenworkWorkspaceCatalogEntry | undefined, path: string, context: ContextMenuOpenContext) => boolean>(() => false);
+  openMenu.current = (entry, path, context) => {
+    if (!fileMenu) return false;
+    context.close({ restoreFocus: false });
+    const ignoreScrollUntil = performance.now() + 100;
+    if (entry?.kind !== "file") {
+      removeScrollListener.current?.();
+      closeReason.current = "outside-press";
+      setMenu(current => current?.open ? { ...current, open: false } : current);
+      return true;
+    }
+    const root = context.anchorElement.getRootNode();
+    if (!(root instanceof ShadowRoot || root instanceof Document)) return true;
+    const rect = DOMRect.fromRect(context.anchorRect);
+    const anchor = { contextElement: context.anchorElement, getBoundingClientRect: () => rect };
+    const target = fileMenu.controller.normalizeWorkspaceTreeEntry(entry);
+    if (target.kind === "unsupported") return true;
+    removeScrollListener.current?.();
+    closeReason.current = undefined;
+    const onScroll = () => {
+      if (performance.now() < ignoreScrollUntil) return;
+      cleanup();
+      setMenu(current => current?.anchor === anchor ? { ...current, open: false } : current);
+    };
+    const cleanup = () => {
+      if (removeScrollListener.current !== cleanup) return;
+      removeScrollListener.current = undefined;
+      if (root instanceof ShadowRoot) root.removeEventListener("scroll", onScroll, true);
+    };
+    if (root instanceof ShadowRoot) root.addEventListener("scroll", onScroll, true);
+    removeScrollListener.current = cleanup;
+    setMenu({ target, path, root, anchor, cleanup, config: fileMenu, owner, open: true });
+    return true;
+  };
+  const releaseTree = useCallback((element: HTMLElement | null) => {
+    if (element === null) removeScrollListener.current?.();
+  }, []);
   const { model } = useFileTree({
     composition: {
       contextMenu: {
         triggerMode: "both",
         buttonVisibility: "when-needed",
         onOpen: (item, context) => {
-          const show = showNativeMenuRef.current;
-          if (!show) return;
-          context.close();
-          if (item.kind !== "file") return;
-          const entry = entriesByPathRef.current.get(item.path.replace(/\/$/, ""));
-          const actions = fileActionsRef.current ?? [];
-          if (!entry || entry.kind !== "file" || actions.length === 0) return;
-          void show(actions.map((action) => ({
-            type: "item", id: action.id, label: action.label, onSelect: () => action.run(entry),
-          })), { point: { x: context.anchorRect.left, y: context.anchorRect.bottom } });
+          openMenu.current(entriesByPathRef.current.get(item.path), item.path, context);
         },
-        render: (item, context) => {
-          if (showNativeMenuRef.current) return null;
-          if (item.kind !== "file") return null;
-          const entry = entriesByPathRef.current.get(item.path.replace(/\/$/, ""));
-          const actions = fileActionsRef.current ?? [];
-          if (!entry || entry.kind !== "file" || actions.length === 0) return null;
-          return buildFileContextMenu(entry, actions, () => context.close());
-        },
+        render: () => null,
       },
     },
     density: "compact",
@@ -118,7 +134,7 @@ export function WorkspaceFileTree({ client, workspaceId, workspaceName, selected
     onSelectionChange: (selectedPaths) => {
       const path = selectedPaths.at(-1)?.replace(/\/$/, "");
       const entry = path ? entriesByPathRef.current.get(path) : undefined;
-      if (entry?.kind === "file") onOpenFileRef.current(entry);
+      if (entry?.kind === "file" && !syncingSelection.current) onOpenFileRef.current(entry);
     },
     paths: [],
     search: false,
@@ -131,12 +147,21 @@ export function WorkspaceFileTree({ client, workspaceId, workspaceName, selected
   useEffect(() => {
     const selected = model.getItem(selectedPath);
     if (!selected) return;
-    for (const path of model.getSelectedPaths()) model.getItem(path)?.deselect();
-    selected.select();
-  }, [model, paths, selectedPath]);
+    syncingSelection.current = enabled;
+    try {
+      for (const path of model.getSelectedPaths()) model.getItem(path)?.deselect();
+      selected.select();
+    } finally {
+      syncingSelection.current = false;
+    }
+  }, [model, paths, selectedPath, enabled]);
+
+  const menuConfig = fileMenu ?? menu?.config;
+  const editorState = useFileActionEditorState(menuConfig?.controller, menu?.target);
 
   return (
     <aside
+      ref={releaseTree}
       className={cn("flex h-full min-h-0 w-40 shrink-0 flex-col border-r border-border bg-muted/20", className)}
       data-workspace-file-tree
       data-workspace-file-count={entries.length}
@@ -174,6 +199,31 @@ export function WorkspaceFileTree({ client, workspaceId, workspaceName, selected
           style={{ ["--trees-fg-override" as string]: "var(--foreground)" }}
         />
       )}
+      {menu && menuConfig ? (
+        <FileActionMenu
+          open={menu.open && menu.owner === owner}
+          modal={false}
+          target={menu.target}
+          controller={menuConfig.controller}
+          actions={buildFileActions({ target: menu.target, runtime: menuConfig.controller.runtime, surface: menuConfig.surface, editorState })}
+          contentProps={{ anchor: menu.anchor, finalFocus: false }}
+          onOpenChange={(open, details) => {
+            closeReason.current = details.reason;
+            if (!open) menu.cleanup();
+            setMenu(current => current?.anchor === menu.anchor ? { ...current, open } : current);
+          }}
+          onOpenChangeComplete={(open) => {
+            if (open) return;
+            menu.cleanup();
+            if (menu.owner === owner && closeReason.current !== "outside-press" && closeReason.current !== "focus-out") {
+              model.getItem(menu.path)?.focus();
+              const row = menu.root.querySelector<HTMLElement>(`[data-item-path="${CSS.escape(menu.path)}"]`);
+              if (row?.isConnected) row.focus({ preventScroll: true });
+            }
+            setMenu(current => current?.anchor === menu.anchor ? undefined : current);
+          }}
+        />
+      ) : null}
       {query.data?.incomplete ? (
         <p role="status" className="border-t border-border px-2 py-1 text-[10px] text-muted-foreground">Some folders could not be read. Check their permissions and refresh.</p>
       ) : null}

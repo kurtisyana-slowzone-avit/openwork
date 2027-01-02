@@ -1758,6 +1758,146 @@
       "when": 1796345137787,
       "tag": "0251_capability_tool_outcome_daily",
       "breakpoints": true
+    },
+    {
+      "idx": 252,
+      "version": "5",
+      "when": 1796688350387,
+      "tag": "0252_workerd_artifact_migration",
+      "breakpoints": true
+    },
+    {
+      "idx": 253,
+      "version": "5",
+      "when": 1796771062894,
+      "tag": "0253_gateway_federation",
+      "breakpoints": true
+    },
+    {
+      "idx": 254,
+      "version": "5",
+      "when": 1796952522338,
+      "tag": "0254_organization_sandbox_link",
+      "breakpoints": true
+    },
+    {
+      "idx": 255,
+      "version": "5",
+      "when": 1796952522339,
+      "tag": "0255_private_value_rules",
+      "breakpoints": true
+    },
+    {
+      "idx": 256,
+      "version": "5",
+      "when": 1796965265104,
+      "tag": "0256_record_permissions",
+      "breakpoints": true
+    },
+    {
+      "idx": 257,
+      "version": "5",
+      "when": 1797289224818,
+      "tag": "0257_connector_access_requests",
+      "breakpoints": true
+    },
+    {
+      "idx": 258,
+      "version": "5",
+      "when": 1797380659231,
+      "tag": "0258_cloud_connector_write_receipt",
+      "breakpoints": true
+    },
+    {
+      "idx": 259,
+      "version": "5",
+      "when": 1797887021028,
+      "tag": "0259_automation_owner_calendar",
+      "breakpoints": true
+    },
+    {
+      "idx": 260,
+      "version": "5",
+      "when": 1797890244317,
+      "tag": "0260_listener_watch",
+      "breakpoints": true
+    },
+    {
+      "idx": 261,
+      "version": "5",
+      "when": 1797903986816,
+      "tag": "0261_gateway_model_profiles",
+      "breakpoints": true
+    },
+    {
+      "idx": 262,
+      "version": "5",
+      "when": 1798488358518,
+      "tag": "0262_gateway_aws_role_isolation",
+      "breakpoints": true
+    },
+    {
+      "idx": 263,
+      "version": "5",
+      "when": 1798524359085,
+      "tag": "0263_organization_extensions",
+      "breakpoints": true
+    },
+    {
+      "idx": 264,
+      "version": "5",
+      "when": 1798535059348,
+      "tag": "0264_extension_installations",
+      "breakpoints": true
+    },
+    {
+      "idx": 265,
+      "version": "5",
+      "when": 1798576764989,
+      "tag": "0265_extension_workspaces",
+      "breakpoints": true
+    },
+    {
+      "idx": 266,
+      "version": "5",
+      "when": 1798580591807,
+      "tag": "0266_app_resource_grants",
+      "breakpoints": true
+    },
+    {
+      "idx": 267,
+      "version": "5",
+      "when": 1798587141828,
+      "tag": "0267_personal_drives",
+      "breakpoints": true
+    },
+    {
+      "idx": 268,
+      "version": "5",
+      "when": 1798830000000,
+      "tag": "0268_multi_agent_slack_channels",
+      "breakpoints": true
+    },
+    {
+      "idx": 269,
+      "version": "5",
+      "when": 1798830000001,
+      "tag": "0269_product_checkout",
+      "breakpoints": true
+    },
+    {
+      "idx": 270,
+      "version": "5",
+      "when": 1798848784260,
+      "tag": "0270_extension_workspace_notice",
+      "breakpoints": true
+    },
+    {
+      "idx": 271,
+      "version": "5",
+      "when": 1798852034000,
+      "tag": "0271_chat_model_defaults_and_health",
+      "breakpoints": true
     }
   ]
 }

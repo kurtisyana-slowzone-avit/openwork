@@ -2,6 +2,7 @@ import { PerformanceObserver } from "node:perf_hooks";
 import { MCP_APP_LAUNCH_TOOL_NAME, MCP_APP_PARALLEL_RESOLVE_CAPABILITY } from "@openwork/types/mcp-app";
 import { timeMcpApp } from "@openwork/types/mcp-app-timing";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { dedicatedViewResponse, mcpAppCspOrigin } from "./mcp-app-sandbox.js";
 import { createHash, randomUUID } from "node:crypto";
 import { SSEClientTransport, SseError } from "@modelcontextprotocol/sdk/client/sse.js";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -30,15 +31,30 @@ import { MCP_APP_RESOURCE_MAX_BYTES } from "./mcp-app-limits.js";
 import {
   assertLocalManagedMcpUrl,
   createLocalManagedMcpGuardedFetch,
+  createDesktopLoopbackMcpFetch,
+  isLoopbackHostname,
   LocalManagedMcpPrivateUrlError,
 } from "./local-managed-mcp-url-guard.js";
 import { diagnoseMcpToolDenies, listMcpFromRuntimeSnapshot } from "./mcp.js";
-import { readEffectiveRuntimeOpencodeConfig, readRuntimeMcpConfigRevisions } from "./runtime-opencode-config-store.js";
+import { isOrganizationMcpName } from "./organization-mcp-names.js";
+import { readEffectiveRuntimeOpencodeConfig, readRuntimeOpencodeConfig, runtimeMcpMap, readRuntimeMcpConfigRevisions } from "./runtime-opencode-config-store.js";
 import { localManagedMcpAppIdentity } from "./local-managed-mcp.js";
+import { isActivatedEnterpriseDenOrigin } from "./enterprise-den-origin.js";
 import { externalFetch } from "./server-fetch.js";
 
+type AppEndpoint = { config: Record<string, unknown>; desktopLoopback?: boolean };
+
 async function listMcp(serverConfig: ServerConfig, workspaceId: string, workspaceRoot: string) {
-  return listMcpFromRuntimeSnapshot(workspaceRoot, await readEffectiveRuntimeOpencodeConfig(serverConfig, workspaceId));
+  const items = await listMcpFromRuntimeSnapshot(workspaceRoot, await readEffectiveRuntimeOpencodeConfig(serverConfig, workspaceId));
+  if (!serverConfig.desktopWorkspaceMcpApps) return items;
+  const workspace = runtimeMcpMap(await readRuntimeOpencodeConfig(serverConfig, workspaceId));
+  return items.map(item => {
+    const url = remoteUrl(item.config);
+    const desktopLoopback = item.source === "config.remote" && Boolean(url && isLoopbackHostname(url.hostname))
+      && Object.hasOwn(workspace, item.name) && workspace[item.name]?.url === item.config.url
+      && item.name !== "openwork" && !isOrganizationMcpName(item.name);
+    return { ...item, desktopLoopback };
+  });
 }
 
 const MCP_APP_EXTENSION = "io.modelcontextprotocol/ui";
@@ -77,6 +93,8 @@ function stripProviderHostActions(value: unknown): unknown {
 }
 
 export type McpAppResource = {
+  access?: { dedicated: boolean; devices: ("camera" | "microphone")[] };
+  provider?: { id: string; name: string; connectionId?: string; viewKey?: string };
   hostConnectionActions?: true;
   launchId?: string;
   refresh?: { resourceDigest: string; expiresAt: number };
@@ -91,6 +109,7 @@ export type McpAppResource = {
 export type McpAppLaunchContext = { sessionId: string | null; readOnly: boolean; engine?: "v1" | "v2" };
 
 type McpAppLaunch = {
+  view?: { key: string; id: string; html: string; csp: McpAppCsp; capture: boolean };
   workspaceId: string;
   workspaceRoot: string;
   sessionId: string | null;
@@ -125,17 +144,31 @@ export function releaseMcpAppLaunch(serverConfig: ServerConfig, workspaceId: str
   return released;
 }
 
+export function serveMcpView(config: ServerConfig, request: Request, url: URL): Response | null {
+  const authority = (request.headers.get("host") ?? url.host).toLowerCase();
+  if (!/^mcp-[^.]+\.localhost\.?(?::[0-9]+)?$/.test(authority)) return null;
+  if (request.method === "GET" && request.headers.get("sec-fetch-dest") === "iframe") {
+    for (const { view } of liveLaunches(config).values()) {
+      if (view && authority === `mcp-${view.id}.localhost${url.port ? ":" + url.port : ""}`
+        && url.pathname === `/view/${view.key}`) {
+        return dedicatedViewResponse(view.html, view.csp, view.capture);
+      }
+    }
+  }
+  return new Response(null, { status: 404 });
+}
+
 function staleLaunch(): McpAppHostError {
   return new McpAppHostError("stale_launch_context", "This view’s launch has expired, closed, or changed. Reopen the view in its original conversation before trying again.");
 }
 
-async function launchFingerprint(input: { serverConfig: ServerConfig; workspaceId: string }, serverName: string, config: Record<string, unknown>): Promise<string> {
+async function launchFingerprint(input: { serverConfig: ServerConfig; workspaceId: string }, serverName: string, { config, desktopLoopback }: AppEndpoint): Promise<string> {
   const managed = await localManagedMcpAppIdentity(input.serverConfig, input.workspaceId, serverName, config.url);
   const runtimeRevisions = readRuntimeMcpConfigRevisions(input.serverConfig, input.workspaceId,
     serverName.startsWith(CONNECT_MCP_APP_HOST_NAME_PREFIX) ? "openwork-cloud" : serverName);
   const privateRevision = serverName.startsWith(CONNECT_MCP_APP_HOST_NAME_PREFIX)
     ? await readOpenWorkConnectMcpAppHostAuthorizationRevision(input.serverConfig, input.workspaceId) : null;
-  return createHash("sha256").update(JSON.stringify({ config, managed, runtimeRevisions, privateRevision })).digest("hex");
+  return createHash("sha256").update(JSON.stringify({ config, desktopLoopback: Boolean(desktopLoopback), managed, runtimeRevisions, privateRevision })).digest("hex");
 }
 
 const BUILT_APP_REVISION_URI = /^ui:\/\/openwork\/apps\/(cob_[0-7][0-9a-hjkmnp-tv-z]{25})\/revisions\/cov_[0-7][0-9a-hjkmnp-tv-z]{25}\/index\.html$/u;
@@ -174,7 +207,12 @@ function bindLaunch(input: { serverConfig: ServerConfig; workspaceId: string; wo
   const expiresAt = Date.now() + LAUNCH_TTL_MS;
   const resourceDigest = input.context.sessionId === null && toolVisibility(tool, "app") && !toolRequiresApproval(tool)
     ? mcpAppResourceDigest(app) : undefined;
+  const provider = app.provider;
+  const view = app.access?.dedicated && provider
+    ? { key: randomUUID(), id: provider.id, html: app.html, csp: app.csp, capture: app.access.devices.length > 0 && !app.csp.frameDomains.length } : undefined;
+  if (view && provider) app = { ...app, provider: { ...provider, viewKey: view.key } };
   launches.set(launchId, {
+    view,
     workspaceId: input.workspaceId, workspaceRoot: input.workspaceRoot, sessionId: input.context.sessionId,
     engine: input.context.engine ?? "v1",
     serverName: app.serverName, toolName: app.toolName, resourceUri: app.resourceUri,
@@ -244,60 +282,50 @@ export function toolUiResourceUri(tool: Partial<Tool>): string | null {
   return uri;
 }
 
-function safeDomain(value: unknown): string | null {
-  if (typeof value !== "string" || value.length > 2048) return null;
-  try {
-    const url = new URL(value);
-    if (url.username || url.password || url.pathname !== "/" || url.search || url.hash) return null;
-    if (url.protocol === "https:") return url.origin;
-    if (url.protocol === "http:" && isLoopbackHostname(url.hostname)) return url.origin;
-  } catch {
-    return null;
-  }
-  return null;
-}
-
-function isLoopbackHostname(hostname: string): boolean {
-  return hostname === "127.0.0.1" || hostname === "localhost" || hostname === "[::1]";
-}
-
-function domainList(value: unknown): string[] {
+function domainList(value: unknown, key: keyof McpAppCsp): string[] {
   if (!Array.isArray(value) || value.length > 16) {
     if (value === undefined) return [];
     throw new McpAppHostError("invalid_resource_csp", "MCP App CSP domain lists must contain at most 16 origins.");
   }
-  const domains = value.map(safeDomain);
-  if (domains.some((domain) => domain === null)) {
-    throw new McpAppHostError("invalid_resource_csp", "MCP App CSP domains must be HTTPS origins (or loopback HTTP origins).");
-  }
-  return Array.from(new Set(domains as string[]));
+  const domains = value.map((entry) => {
+    const origin = mcpAppCspOrigin(entry, key);
+    if (!origin) {
+      const allowed = key === "connectDomains" ? "HTTPS or WSS origins (HTTP or WS on loopback)" : "HTTPS origins (HTTP on loopback)";
+      throw new McpAppHostError("invalid_resource_csp", `MCP App CSP ${key} must contain only exact ${allowed}.`);
+    }
+    return origin;
+  });
+  return Array.from(new Set(domains));
 }
 
-function resourcePresentationMeta(value: unknown): { csp: McpAppCsp; prefersBorder: boolean } {
+function appProvider(workspaceId: string, fingerprint: string, server: string, name: string, connectionId?: string) {
+  const id = createHash("sha256").update(JSON.stringify([workspaceId, fingerprint, server, connectionId])).digest("hex").slice(0, 32);
+  return { id, name, connectionId };
+}
+
+function resourcePresentationMeta(value: unknown): Pick<McpAppResource, "csp" | "prefersBorder" | "access"> {
   const meta = isRecord(value) ? value : {};
   const ui = isRecord(meta.ui) ? meta.ui : {};
   const csp = isRecord(ui.csp) ? ui.csp : {};
   const permissions = isRecord(ui.permissions) ? ui.permissions : {};
-  if (Object.keys(permissions).length > 0 || ui.domain !== undefined) {
-    throw new McpAppHostError(
-      "unsupported_resource_permissions",
-      "This OpenWork host slice does not grant device permissions or dedicated sandbox origins.",
-    );
-  }
+  const dedicated = typeof ui.domain === "string" && ui.domain.length <= 253
+    && /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(ui.domain);
+  const devices = (["microphone", "camera"] as const).filter(key => isRecord(permissions[key]));
   return {
+    ...(dedicated || devices.length ? { access: { dedicated, devices } } : {}),
     csp: {
-      connectDomains: domainList(csp.connectDomains),
-      resourceDomains: domainList(csp.resourceDomains),
-      frameDomains: domainList(csp.frameDomains),
-      baseUriDomains: domainList(csp.baseUriDomains),
+      connectDomains: domainList(csp.connectDomains, "connectDomains"),
+      resourceDomains: domainList(csp.resourceDomains, "resourceDomains"),
+      frameDomains: domainList(csp.frameDomains, "frameDomains"),
+      baseUriDomains: domainList(csp.baseUriDomains, "baseUriDomains"),
     },
     prefersBorder: ui.prefersBorder !== false,
   };
 }
 
-function mcpAppResourceDigest({ html, csp, prefersBorder }: Pick<McpAppResource, "html" | "csp" | "prefersBorder">): string {
+function mcpAppResourceDigest({ html, csp, prefersBorder, access }: Pick<McpAppResource, "html" | "csp" | "prefersBorder" | "access">): string {
   return createHash("sha256").update(JSON.stringify({
-    html,
+    html, access,
     csp: {
       connectDomains: [...csp.connectDomains].sort(),
       resourceDomains: [...csp.resourceDomains].sort(),
@@ -352,6 +380,7 @@ function connectionFailure(error: unknown): string {
 }
 
 function remoteAccessError(error: unknown): McpAppHostError | null {
+  if (error instanceof LocalManagedMcpPrivateUrlError) return new McpAppHostError("unsafe_server_url", error.message);
   if (error instanceof UnauthorizedError
     || ((error instanceof StreamableHTTPError || error instanceof SseError) && error.code === 401)) {
     return new McpAppHostError("mcp_auth_required", "Sign in to the connection in settings, then reopen this view.");
@@ -362,18 +391,16 @@ function remoteAccessError(error: unknown): McpAppHostError | null {
   return null;
 }
 
-async function connectRemoteClient(config: Record<string, unknown>): Promise<Client> {
+async function connectRemoteClient({ config, desktopLoopback }: AppEndpoint): Promise<Client> {
   const url = remoteUrl(config);
   if (!url) throw new McpAppHostError("unsupported_transport", "MCP Apps currently require a configured remote HTTP MCP server.");
+  const allowDesktopLoopback = desktopLoopback && !await isActivatedEnterpriseDenOrigin(url.origin);
   try {
-    await assertLocalManagedMcpUrl(url.toString());
+    if (!allowDesktopLoopback) await assertLocalManagedMcpUrl(url.toString(), url.origin);
   } catch (error) {
-    if (error instanceof LocalManagedMcpPrivateUrlError) {
-      throw new McpAppHostError("unsafe_server_url", error.message);
-    }
-    throw error;
+    throw remoteAccessError(error) ?? error;
   }
-  const transportFetch = createLocalManagedMcpGuardedFetch();
+  const transportFetch = allowDesktopLoopback ? createDesktopLoopbackMcpFetch(url) : createLocalManagedMcpGuardedFetch(url.origin);
   const canonicalCloud = url.pathname === "/mcp/agent" && await trustedAppHostCloudEndpoint(config);
   const guardedFetch: typeof transportFetch = async (target, init) => {
     if (canonicalCloud && new URL(String(target)).href !== url.href) {
@@ -416,10 +443,10 @@ async function connectRemoteClient(config: Record<string, unknown>): Promise<Cli
 }
 
 async function withRemoteClient<T>(
-  config: Record<string, unknown>,
+  endpoint: AppEndpoint,
   run: (client: Client) => Promise<T>,
 ): Promise<T> {
-  const client = await connectRemoteClient(config);
+  const client = await connectRemoteClient(endpoint);
   try {
     return await run(client);
   } catch (error) {
@@ -430,10 +457,10 @@ async function withRemoteClient<T>(
 }
 
 async function withResolveClient<T>(
-  config: Record<string, unknown>,
+  endpoint: AppEndpoint,
   run: (client: Client) => Promise<T>,
 ): Promise<{ value: T; client: Client }> {
-  const client = await connectRemoteClient(config);
+  const client = await connectRemoteClient(endpoint);
   try {
     return { value: await run(client), client };
   } catch (error) {
@@ -475,31 +502,35 @@ const LAUNCH_SESSION_REFUSALS = new Set([
   "tool_resource_mismatch", "mcp_app_refresh_denied", "result_too_large", "inactive_session",
 ]);
 
-function closeLaunchSession(key: string): void {
-  const session = launchSessions.get(key);
-  if (!session) return;
-  launchSessions.delete(key);
-  if (session.idle) clearTimeout(session.idle);
+function closeLaunchSessionClient(session: LaunchSession): void {
   void session.client.then((client) => client.close()).catch(() => undefined);
 }
 
+function retireLaunchSession(key: string, session = launchSessions.get(key)): void {
+  if (!session || launchSessions.get(key) !== session) return;
+  launchSessions.delete(key);
+  if (session.idle) clearTimeout(session.idle);
+  session.idle = undefined;
+  if (session.inFlight === 0) closeLaunchSessionClient(session);
+}
+
 function closeLaunchSessions(launchId: string): void {
-  for (const key of [...launchSessions.keys()]) if (key.startsWith(`${launchId}\n`)) closeLaunchSession(key);
+  for (const key of [...launchSessions.keys()]) if (key.startsWith(`${launchId}\n`)) retireLaunchSession(key);
 }
 
 function addLaunchSession(key: string, session: LaunchSession): void {
-  closeLaunchSession(key);
+  retireLaunchSession(key);
   launchSessions.set(key, session);
   while (launchSessions.size > MAX_LAUNCH_SESSIONS) {
     const oldest = launchSessions.keys().next().value;
     if (oldest === undefined) break;
-    closeLaunchSession(oldest);
+    retireLaunchSession(oldest);
   }
 }
 
 function idleCloseLaunchSession(key: string, session: LaunchSession): void {
   if (session.inFlight !== 0 || launchSessions.get(key) !== session) return;
-  session.idle = setTimeout(() => closeLaunchSession(key), LAUNCH_SESSION_IDLE_MS);
+  session.idle = setTimeout(() => retireLaunchSession(key, session), LAUNCH_SESSION_IDLE_MS);
   session.idle.unref?.();
 }
 
@@ -511,13 +542,12 @@ function adoptLaunchSession(key: string, client: Client): void {
 
 async function withLaunchSession<T>(
   key: string,
-  config: Record<string, unknown>,
+  endpoint: AppEndpoint,
   run: (client: Client) => Promise<T>,
 ): Promise<T> {
   let session = launchSessions.get(key);
   if (!session) {
-    const created: LaunchSession = { client: connectRemoteClient(config), inFlight: 0 };
-    created.client.catch(() => { if (launchSessions.get(key) === created) launchSessions.delete(key); });
+    const created: LaunchSession = { client: connectRemoteClient(endpoint), inFlight: 0 };
     addLaunchSession(key, created);
     session = created;
   }
@@ -528,11 +558,14 @@ async function withLaunchSession<T>(
   try {
     return await run(await current.client);
   } catch (error) {
-    if (!(error instanceof McpAppHostError) || !LAUNCH_SESSION_REFUSALS.has(error.code)) closeLaunchSession(key);
+    if (!(error instanceof McpAppHostError) || !LAUNCH_SESSION_REFUSALS.has(error.code)) retireLaunchSession(key, current);
     throw remoteAccessError(error) ?? error;
   } finally {
     current.inFlight -= 1;
-    idleCloseLaunchSession(key, current);
+    if (current.inFlight === 0) {
+      if (launchSessions.get(key) === current) idleCloseLaunchSession(key, current);
+      else closeLaunchSessionClient(current);
+    }
   }
 }
 
@@ -604,7 +637,7 @@ async function privateConnectMcpConfigUntimed(input: {
   workspaceId: string;
   connectionId?: string;
   serverName?: string;
-}): Promise<{ serverName: string; config: Record<string, unknown> } | null> {
+}): Promise<{ serverName: string; name: string; config: Record<string, unknown> } | null> {
   if (input.connectionId === undefined && !input.serverName?.startsWith(CONNECT_MCP_APP_HOST_NAME_PREFIX)) return null;
   let descriptor = await findOpenWorkConnectMcpAppHostServer(
     input.serverConfig,
@@ -640,6 +673,7 @@ async function privateConnectMcpConfigUntimed(input: {
   if (!appHostAuthorization) throw connectCatalogError("missing_app_host_auth");
   return {
     serverName: connectMcpAppHostName(descriptor.connectionId),
+    name: descriptor.name,
     config: {
       type: "remote",
       url: descriptor.url,
@@ -788,7 +822,7 @@ export async function listMcpAppCatalog(input: {
     .filter((item) => item.config.enabled !== false && remoteUrl(item.config) && !connectHostNames.has(item.name))
     .map(async (item): Promise<McpAppCatalogServer> => {
       try {
-        const apps = await withCatalogProbeTimeout(withRemoteClient(item.config, (client) =>
+        const apps = await withCatalogProbeTimeout(withRemoteClient(item, (client) =>
           catalogAppsFromClient(client, {
             serverName: item.name,
             workspaceRoot: input.workspaceRoot,
@@ -835,7 +869,7 @@ export async function listMcpAppCatalog(input: {
       },
     };
     try {
-      const apps = await withCatalogProbeTimeout(withRemoteClient(config, (client) =>
+      const apps = await withCatalogProbeTimeout(withRemoteClient({ config }, (client) =>
         catalogAppsFromClient(client, {
           serverName: hostName,
           workspaceRoot: input.workspaceRoot,
@@ -876,8 +910,8 @@ export async function resolveMcpAppResource(input: {
   try {
     for (const item of candidates) {
       if (!remoteUrl(item.config)) continue;
-      const fingerprint = await launchFingerprint(input, item.name, item.config);
-      const match = await withResolveClient(item.config, async (client) => {
+      const fingerprint = await launchFingerprint(input, item.name, item);
+      const match = await withResolveClient(item, async (client) => {
         const tool = (await listTools(client)).find((candidate) => (
           projectedMcpToolName(item.name, candidate.name) === input.projectedToolName
         ));
@@ -898,6 +932,7 @@ export async function resolveMcpAppResource(input: {
         const presentation = resourcePresentationMeta(resource.meta);
         return {
           app: {
+            provider: appProvider(input.workspaceId, fingerprint, item.name, remoteUrl(item.config)?.host ?? item.name),
             serverName: item.name,
             toolName: tool.name,
             resourceUri,
@@ -957,9 +992,9 @@ export async function resolveConnectMcpAppResource(input: {
     throw new McpAppHostError("server_unavailable", "The originating Connect MCP server is not available to this workspace.");
   }
   const { serverName } = item;
-  const fingerprint = await launchFingerprint(input, serverName, item.config);
+  const fingerprint = await launchFingerprint(input, serverName, item);
 
-  const { value: match, client } = await withResolveClient(item.config, async (client) => {
+  const { value: match, client } = await withResolveClient(item, async (client) => {
     const read = (resourceUri: string) => readAppResource(input, serverName, fingerprint, resourceUri, client).catch((cause: unknown) => {
       if (cause instanceof McpAppHostError) throw cause;
       throw new McpAppHostError(
@@ -996,6 +1031,7 @@ export async function resolveConnectMcpAppResource(input: {
 
     return {
       app: {
+        provider: appProvider(input.workspaceId, fingerprint, serverName, item.name, input.launch.connectionId),
         serverName,
         toolName: tool.name,
         resourceUri,
@@ -1034,8 +1070,8 @@ export async function resolveSameServerMcpAppResource(input: {
   const matches: Array<{ app: McpAppResource; fingerprint: string; tool: Tool; client: Client }> = [];
   try {
     for (const item of candidates) {
-      const fingerprint = await launchFingerprint(input, item.name, item.config);
-      const match = await withResolveClient(item.config, async (client) => {
+      const fingerprint = await launchFingerprint(input, item.name, item);
+      const match = await withResolveClient(item, async (client) => {
         const tools = await listTools(client);
         const gatewayTool = tools.find((tool) => projectedMcpToolName(item.name, tool.name) === input.projectedToolName);
         if (!gatewayTool || !toolVisibility(gatewayTool, "model")) return null;
@@ -1058,6 +1094,7 @@ export async function resolveSameServerMcpAppResource(input: {
         const resource = findHtmlResource(resourceUri, read);
         return {
           app: {
+            provider: appProvider(input.workspaceId, fingerprint, item.name, remoteUrl(item.config)?.host ?? item.name),
             serverName: item.name,
             toolName: launchTool.name,
             resourceUri,
@@ -1130,16 +1167,19 @@ export async function callMcpAppTool(input: {
     if (!item || item.config.enabled === false) {
       throw new McpAppHostError("server_unavailable", "The originating MCP server is not available to this workspace. Reopen the view after restoring the connection.");
     }
-    if (await launchFingerprint(input, input.serverName, item.config) !== launch.fingerprint) {
+    if (await launchFingerprint(input, input.serverName, item) !== launch.fingerprint) {
       releaseMcpAppLaunch(input.serverConfig, input.workspaceId, launchId);
       throw staleLaunch();
     }
     assertLive();
-    return item.config;
+    return item;
   };
-  const config = await currentConfig();
-  return await withLaunchSession(`${launchId}\n${launch.fingerprint}`, config, async (client) => {
+  const endpoint = await currentConfig();
+  const { config } = endpoint;
+  return await withLaunchSession(`${launchId}\n${launch.fingerprint}`, endpoint, async (client) => {
+    assertLive();
     const tools = await listTools(client);
+    assertLive();
     const original = tools.find((candidate) => candidate.name === launch.toolName);
     if (!original || !toolVisibility(original, "app") || toolUiResourceUri(original) !== launch.resourceUri) throw staleLaunch();
     if (expectedResourceDigest !== undefined

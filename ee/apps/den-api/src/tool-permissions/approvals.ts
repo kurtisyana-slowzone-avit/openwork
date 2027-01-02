@@ -3,9 +3,12 @@ import { MemberTable, PersonalAgentShareTable, PersonalAgentTable, TeamMemberTab
 import { createDenTypeId, isDenTypeId, normalizeDenTypeId } from "@openwork-ee/utils/typeid"
 import type { ToolApproval, ToolApprovalDecision } from "@openwork/types/den/tool-permissions"
 import { db } from "../db.js"
-import { cachedOrganizationFeatureEnabled, organizationFeatureEnabled } from "../features.js"
+import { env } from "../env.js"
+import { moduleApprovalScope } from "../modules/approval-scope.js"
 import { loadApplicableToolPermissionRules, type ToolPermissionRuleScope } from "./evaluate.js"
 import { grantAgentSkillByCapability, SKILLS_CONNECTION_ID, syncAgentMemberConnectionGrants } from "../personal-agents/agent-member.js"
+import { OPENWORK_CONNECTION_ID } from "../personal-agents/connector-access.js"
+import { recordsRequiringApproval } from "../personal-agents/record-permissions.js"
 import { limitAgentConnectionToChosenTools, setSubjectToolRule, type ToolPermissionTransaction } from "./rules.js"
 
 export type ToolApprovalRow = typeof ToolApprovalTable.$inferSelect
@@ -13,6 +16,7 @@ export type ToolApprovalContext =
   | { kind: "agent" | "automation"; id: string; label: string; runId: string }
   | { kind: "agent"; id: string; label: string; runId: null; chatTurnId: string }
   | { kind: "chat"; id: null; label: null; runId: null }
+  | { kind: "chat"; id: `module:${string}`; label: string; runId: null }
 export type ToolApprovalKey = { organizationId: string; memberId: string; context: ToolApprovalContext; connectionId: string; toolName: string }
 const table = ToolApprovalTable
 const DAY = 86_400_000
@@ -115,11 +119,21 @@ export async function claimAgentConnectorToolApproval(input: AgentConnectorAppro
   return db.transaction(async (tx) => await lockMember(tx, input) && claim(tx, input, true))
 }
 
-export async function claimOrRequestToolApproval(input: PendingToolApproval): Promise<"claimed" | "created" | "pending" | "member_missing"> {
+type ToolApprovalDispatchResult =
+  | { status: "claimed" }
+  | { status: "member_missing" }
+  | { status: "created" | "pending"; id: string }
+
+export async function claimOrRequestToolApproval(input: PendingToolApproval): Promise<ToolApprovalDispatchResult> {
   return db.transaction(async (tx) => {
-    if (!await lockMember(tx, input)) return "member_missing"
-    if (await claim(tx, input)) return "claimed"
-    return (await createPending(tx, input)).created ? "created" : "pending"
+    if (!await lockMember(tx, input)) return { status: "member_missing" }
+    if (input.context.kind === "chat" && input.context.id?.startsWith("module:")) {
+      const scope = await moduleApprovalScope(tx, input.organizationId, input.memberId)
+      if (!scope || !input.context.id.startsWith(scope.prefix)) return { status: "member_missing" }
+    }
+    if (await claim(tx, input)) return { status: "claimed" }
+    const { id, created } = await createPending(tx, input)
+    return { status: created ? "created" : "pending", id }
   })
 }
 
@@ -129,12 +143,18 @@ export function toolApprovalView(row: ToolApprovalRow): ToolApproval {
     status: row.status, createdAt: row.created_at.toISOString() }
 }
 
+function isModuleApproval(row: ToolApprovalRow) {
+  return row.context_kind === "chat" && row.context_id?.startsWith("module:")
+}
+
 export async function listPendingMemberToolApprovals(organizationId: string, memberId: string): Promise<ToolApproval[]> {
   const rows = await db.$primary.select().from(table).where(and(eq(table.organization_id, normalizeDenTypeId("organization", organizationId)),
     eq(table.requested_by_member_id, normalizeDenTypeId("member", memberId)), eq(table.status, "pending"),
     inArray(table.context_kind, ["automation", "chat"]), gte(table.created_at, pendingToolApprovalCutoff()),
   )).orderBy(desc(table.created_at), desc(table.id))
-  return rows.map(toolApprovalView)
+  if (!rows.some(isModuleApproval)) return rows.map(toolApprovalView)
+  const scope = await moduleApprovalScope(db.$primary, organizationId, memberId)
+  return rows.filter(row => !isModuleApproval(row) || (scope && row.context_id?.startsWith(scope.prefix))).map(toolApprovalView)
 }
 
 export async function listAgentToolApprovals(organizationId: string, agentId: string, options: { memberId?: string; limit?: number } = {}): Promise<ToolApprovalRow[]> {
@@ -147,10 +167,7 @@ export async function listAgentToolApprovals(organizationId: string, agentId: st
 
 export async function toolApprovalRules(row: Pick<ToolApprovalRow, "organization_id" | "requested_by_member_id" | "connection_id" | "tool_name">, scope: ToolPermissionRuleScope, tx?: ToolPermissionTransaction) {
   const organizationId = row.organization_id
-  const teamAndMember = tx
-    ? await organizationFeatureEnabled(organizationId, "toolPermissions", { database: tx, lock: "share" })
-    : await cachedOrganizationFeatureEnabled(organizationId, "toolPermissions")
-  const memberId = teamAndMember ? row.requested_by_member_id : undefined
+  const memberId = env.features.deployment === "cloud" ? row.requested_by_member_id : undefined
   const query = memberId && (tx ?? db.$primary).select({ id: TeamTable.id }).from(TeamTable)
     .innerJoin(TeamMemberTable, eq(TeamMemberTable.teamId, TeamTable.id))
     .where(and(eq(TeamTable.organizationId, organizationId), eq(TeamMemberTable.orgMembershipId, memberId)))
@@ -160,7 +177,15 @@ export async function toolApprovalRules(row: Pick<ToolApprovalRow, "organization
 }
 
 export async function toolApprovalRequiresAsk(row: ToolApprovalRow, tx?: ToolPermissionTransaction) {
-  return (await toolApprovalRules(row, { mode: "ordinary" }, tx)).some(({ rule }) => rule === "ask")
+  if ((await toolApprovalRules(row, { mode: "ordinary" }, tx)).some(({ rule }) => rule === "ask")) return true
+  if (row.context_kind !== "agent" || !row.context_id || row.connection_id !== OPENWORK_CONNECTION_ID || row.connector_access) return false
+  const agent = { organizationId: row.organization_id, agentId: row.context_id }
+  switch (row.tool_name) {
+    case "updatePersonalAgent": return (await recordsRequiringApproval(agent, ["agent", "agent_brief"], tx)).size > 0
+    case "updatePersonalAgentRoutine": return (await recordsRequiringApproval(agent, ["agent_routines"], tx)).size > 0
+    case "rememberForPersonalAgent": return (await recordsRequiringApproval(agent, ["agent_memory"], tx)).size > 0
+    default: return false
+  }
 }
 
 type ConnectorApprovalAgent = typeof PersonalAgentTable.$inferSelect
@@ -188,6 +213,10 @@ export async function decideToolApproval(input: {
         : and(inArray(table.context_kind, ["chat", "automation"]), eq(table.requested_by_member_id, memberId)),
     )).limit(1).for("update")
     if (!row || (row.status === "pending" && row.created_at < pendingToolApprovalCutoff())) return null
+    if (isModuleApproval(row)) {
+      const scope = await moduleApprovalScope(tx, organizationId, memberId)
+      if (!scope || !row.context_id?.startsWith(scope.prefix)) return null
+    }
     const owner = agent?.owner_member_id === memberId
     const requester = memberId === row.requested_by_member_id
     const [manager] = !owner && agent && row.connector_access && input.decision === "turn_on"

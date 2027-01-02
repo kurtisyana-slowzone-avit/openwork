@@ -21,10 +21,13 @@ own files, built on OpenCode. This repo is public.
   ship without a flag.
 * **UI follows `DESIGN.md`.** Cite its rule ids in the PR and attach
   screenshots.
-* **Generated contracts.** Never commit or hand-edit OpenAPI or
-  `packages/sdk/src/gen/**`. Never regenerate a Drizzle migration snapshot to
-  resolve a conflict.
-* **Code.** pnpm only. Reuse `@/components`; end users are non-technical.
+* **Compose every meaningful UI decision.** Give independently changeable
+  controls, views and children a stable typed path and native fallback.
+  Keep state and authority in the host. See [the rule](docs/quality/ui-composition.md)
+  for reviewed exceptions and `pnpm ui:check`.
+* **Migrations.** Never regenerate a Drizzle migration snapshot to resolve a
+  conflict.
+* **Code.** Reuse `@/components`; end users are non-technical.
 * **Fix the root cause.** A workaround you find is debt to remove, not a
   pattern to copy. Never write a comment or doc that justifies a shortcut.
 * **Checks.** Run `pnpm check` before you say you are done. It is the

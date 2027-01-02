@@ -6,6 +6,7 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { PublicPart } from "@/react-app/kernel/modules/public-part"
 
 const WEEKDAYS = [
   { value: 1, label: "Mon" },
@@ -80,8 +81,6 @@ export function AutomationScheduleFields(props: {
   const schedule = props.schedule
   if (schedule.kind === "event") return null
   const time = timeForSchedule(schedule)
-  const intervalOffered = true
-  const meetingsOffered = true
 
   const changeScheduleKind = (kind: typeof schedule.kind) => {
     const timezone = schedule.timezone
@@ -113,7 +112,9 @@ export function AutomationScheduleFields(props: {
     <>
       <div className="grid gap-4 md:grid-cols-2">
         <div className="space-y-2">
-          <Label htmlFor={id("frequency")}>Schedule</Label>
+          <PublicPart path="automations.editor.schedule.frequency" value={{ label: "Schedule", kind: schedule.kind }}>
+            {({ label }) => <Label htmlFor={id("frequency")}>{label}</Label>}
+          </PublicPart>
           <ScheduleSelect
             id={id("frequency")}
             value={schedule.kind}
@@ -121,15 +122,17 @@ export function AutomationScheduleFields(props: {
               { value: "once", label: "Once" },
               { value: "daily", label: "Daily" },
               { value: "weekly", label: "Weekly" },
-              ...(intervalOffered ? [{ value: "interval" as const, label: "Every few hours" }] : []),
-              ...(meetingsOffered ? [{ value: "calendar" as const, label: "Around my meetings" }] : []),
+              { value: "interval", label: "Every few hours" },
+              { value: "calendar", label: "Around my meetings" },
             ]}
             onChange={changeScheduleKind}
           />
         </div>
         {schedule.kind === "calendar" ? (
           <div className="space-y-2">
-            <Label htmlFor={id("meeting-moment")}>Runs</Label>
+            <PublicPart path="automations.editor.schedule.calendar.moment" value={{ label: "Runs" }}>
+              {({ label }) => <Label htmlFor={id("meeting-moment")}>{label}</Label>}
+            </PublicPart>
             <ScheduleSelect
               id={id("meeting-moment")}
               value={`${schedule.edge}:${Math.abs(schedule.offsetMinutes)}`}
@@ -145,7 +148,9 @@ export function AutomationScheduleFields(props: {
           </div>
         ) : schedule.kind === "interval" ? (
           <div className="space-y-2">
-            <Label htmlFor={id("every-hours")}>Every</Label>
+            <PublicPart path="automations.editor.schedule.interval.every" value={{ label: "Every" }}>
+              {({ label }) => <Label htmlFor={id("every-hours")}>{label}</Label>}
+            </PublicPart>
             <ScheduleSelect
               id={id("every-hours")}
               value={schedule.everyHours}
@@ -156,7 +161,9 @@ export function AutomationScheduleFields(props: {
           </div>
         ) : schedule.kind === "once" ? (
           <div className="space-y-2">
-            <Label htmlFor={id("once-at")}>Run at</Label>
+            <PublicPart path="automations.editor.schedule.runAt" value={{ label: "Run at" }}>
+              {({ label }) => <Label htmlFor={id("once-at")}>{label}</Label>}
+            </PublicPart>
             <Input
               id={id("once-at")}
               type="datetime-local"
@@ -169,7 +176,9 @@ export function AutomationScheduleFields(props: {
           </div>
         ) : (
           <div className="space-y-2">
-            <Label htmlFor={id("time")}>Time</Label>
+            <PublicPart path="automations.editor.schedule.time" value={{ label: "Time", kind: schedule.kind }}>
+              {({ label }) => <Label htmlFor={id("time")}>{label}</Label>}
+            </PublicPart>
             <Input
               id={id("time")}
               type="time"
@@ -183,7 +192,9 @@ export function AutomationScheduleFields(props: {
       {schedule.kind === "interval" ? (
         <div className="grid gap-4 md:grid-cols-2">
           <div className="space-y-2">
-            <Label htmlFor={id("window-start")}>From</Label>
+            <PublicPart path="automations.editor.schedule.interval.start" value={{ label: "From" }}>
+              {({ label }) => <Label htmlFor={id("window-start")}>{label}</Label>}
+            </PublicPart>
             <ScheduleSelect
               id={id("window-start")}
               value={schedule.startHour}
@@ -192,7 +203,9 @@ export function AutomationScheduleFields(props: {
             />
           </div>
           <div className="space-y-2">
-            <Label htmlFor={id("window-end")}>Until</Label>
+            <PublicPart path="automations.editor.schedule.interval.end" value={{ label: "Until" }}>
+              {({ label }) => <Label htmlFor={id("window-end")}>{label}</Label>}
+            </PublicPart>
             <ScheduleSelect
               id={id("window-end")}
               value={schedule.endHour}
@@ -220,7 +233,9 @@ export function AutomationScheduleFields(props: {
 
       {schedule.kind === "weekly" || schedule.kind === "interval" ? (
         <div className="space-y-2">
-          <Label>Days</Label>
+          <PublicPart path="automations.editor.schedule.days" value={{ label: "Days", kind: schedule.kind }}>
+            {({ label }) => <Label>{label}</Label>}
+          </PublicPart>
           <div className="flex flex-wrap gap-2">
             {WEEKDAYS.map((day) => (
               <Button
@@ -248,7 +263,9 @@ export function AutomationTimezoneField(props: {
   const id = `${props.idPrefix ?? "automation"}-timezone`
   return (
     <div className="space-y-2">
-      <Label htmlFor={id}>Timezone</Label>
+      <PublicPart path="automations.editor.schedule.timezone" value={{ label: "Timezone" }}>
+        {({ label }) => <Label htmlFor={id}>{label}</Label>}
+      </PublicPart>
       <Input id={id} value={props.timezone} onChange={(event) => props.onChange(event.currentTarget.value)} />
     </div>
   )

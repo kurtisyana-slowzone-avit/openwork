@@ -2,6 +2,7 @@
 import { useCallback, useRef } from "react";
 import { CodeView, EditProvider, type CreateEditor } from "@pierre/diffs/react";
 import { Editor } from "@pierre/diffs/edit";
+import { PublicPart } from "@/react-app/kernel/modules/public-part";
 
 const OPENWORK_CODE_CSS = `
   :host {
@@ -20,10 +21,11 @@ type ArtifactCodeViewProps = {
   path: string;
   content: string;
   editable?: boolean;
+  version?: number;
   onChange?: (content: string) => void;
 };
 
-export function ArtifactCodeView({ name, path, content, editable = false, onChange }: ArtifactCodeViewProps) {
+export function ArtifactCodeView({ name, path, content, editable = false, version, onChange }: ArtifactCodeViewProps) {
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
   const initialContentRef = useRef(content);
@@ -34,7 +36,7 @@ export function ArtifactCodeView({ name, path, content, editable = false, onChan
   }
   const createEditor = useCallback<CreateEditor<undefined>>((options) => new Editor(options), []);
 
-  return (
+  const editor = (
     <div className="h-full overflow-hidden bg-background" data-artifact-code-view={path}>
       <EditProvider createEditor={createEditor}>
         <CodeView
@@ -43,7 +45,7 @@ export function ArtifactCodeView({ name, path, content, editable = false, onChan
           items={[{
             id: path,
             type: "file",
-            file: { name, contents: editable ? initialContentRef.current : content, cacheKey: path },
+            file: { name, contents: editable ? initialContentRef.current : content, cacheKey: version === undefined ? path : `${path}:${version}` },
             edit: editable,
           }]}
           onItemEditChange={(_item, file) => {
@@ -59,4 +61,5 @@ export function ArtifactCodeView({ name, path, content, editable = false, onChan
       </EditProvider>
     </div>
   );
+  return <PublicPart path="artifacts.editor.code" value={{ readOnly: !editable }}>{editor}</PublicPart>;
 }

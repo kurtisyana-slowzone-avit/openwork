@@ -9,6 +9,7 @@ import {
 } from "@openwork/features"
 
 const graduated = [
+  "browserMemorySaver", "idleBrowserThrottling",
   "googleCalendarRecurrence", "googleDrivePdfText", "plainFreeModel", "settledSessions",
   "appToolRepair", "publicApps", "appSites", "composerBackgroundTasks", "agentQuestions",
   "steadyLiveTurn", "ssoPerOrganization", "superAdminPermissionSet", "desktopPersonalConnectors",
@@ -52,9 +53,15 @@ const graduated = [
   "questionInThread", "sessionTree", "sideChatFromSelection",
   "automationAtomicCancellation", "mcpDiscoveryCancelStream",
   "providerOauthPollSingleFlight", "workspaceSyncRetiredErrorFence",
+  "artifactStorage", "landingAdConsent", "landingDownloadLinkEmail", "mcpLibrary",
+  "desktopEarlyComposer", "resumeDesktopSession", "smartRouterModelOrder",
+  "onboardingEmails", "poppyDiscovery", "toolPermissions", "usageAlertEmails",
+  "adminComputerSetup", "agentSlackDm", "browserToolApprovals", "clientAccessControls",
+  "computerGrants", "durableDesktopAnalytics", "toolActivityHistory",
+  "gatewayIpNotifications", "unifiedFileActions", "automationSimpleReview", "mcpAppPermissions",
 ]
 
-test("completed November rollouts are retired rather than permanently enabled flags", () => {
+test("completed rollouts are retired rather than permanently enabled flags", () => {
   const active = new Set<string>(FEATURE_KEYS)
   const retired = new Set<string>(RETIRED_FEATURE_KEYS)
   for (const key of graduated) {
@@ -86,7 +93,8 @@ test("old operator locks cannot turn graduated features off or enter the active 
 
 const removed = [
   "connectEngineTools", "connectStandardTools", "connectionMcpServers",
-  "sandboxGateway", "workbotDocumentEditing",
+  "sandboxGateway", "workbotDocumentEditing", "administratorRecovery",
+  "sideChatActions", "sideQuestions", "singleSlotSidePane",
 ]
 
 test("removed experiments cannot be enabled with old operator locks", () => {

@@ -1,21 +1,24 @@
+import { whenIdle } from "@/react-app/infra/when-idle";
 import type { UIMessage } from "ai";
 import { create } from "zustand";
 import type { FilePart, Part, PermissionRequest, PermissionV2Request, QuestionRequest, Session, SessionStatus, Todo } from "@opencode-ai/sdk/v2/client";
 
 import { getReactQueryClient } from "../../../infra/query-client";
 import { readGatewayUsageScope } from "@/app/lib/gateway-usage-scope";
+import { dispatchProviderCatalogChanged } from "@/app/lib/provider-events";
 import { refreshGatewayUsageAfterCompletion } from "../../cloud/gateway-usage-refresh";
 import { gatewayUsageQueryPrefix } from "../../cloud/gateway-usage-state";
-import { mergeReplyMetadata, replyModelFromInfo } from "./reply-model";
-import { providerCredentialScope, useProviderCredentialHealth } from "../../connections/provider-auth/credential-health";
+import { mergeReplyMetadata, replyModelFromInfo, replyStoppedFromInfo } from "./reply-model";
+import { providerCredentialScope, recentProviderRejection, useProviderCredentialHealth } from "../../connections/provider-auth/credential-health";
 import { isProviderCredentialRejection } from "./session-error";
 import { closeSessionBrowserTabs } from "@/app/lib/desktop";
-import { observeFeatureTool, captureOnboardingEvent } from "@/app/lib/analytics";
+import { observeFeatureTool, rememberFailedTurn } from "@/app/lib/analytics";
 import { trackTaskCompleted, trackTaskFailed } from "@/app/lib/den-telemetry";
 import { noteActivationRunCompleted } from "../../cloud/activation/use-activation";
 import { observeModelsTaskEvent } from "@/app/lib/models-task-analytics";
 import { createClient, unwrap } from "@/app/lib/opencode";
-import { AUTO_ROUTES_EVENT, createClientV2, isOpencodeV2BaseUrl } from "@/app/lib/opencode-v2-adapter";
+import { AUTO_ROUTES_EVENT, createClientV2, isCloudEngineBaseUrl, isOpencodeV2BaseUrl } from "@/app/lib/opencode-v2-adapter";
+import { observeCloudDelegationOutcome, readCloudChildren } from "./cloud-delegation-sync";
 import { useAutoRouteStore } from "./auto-route-store";
 import { autoRouterReplyRoutes } from "@openwork/types/den/auto-router";
 import { perfNow, recordPerfLog } from "@/app/lib/perf-log";
@@ -69,6 +72,7 @@ import {
   type PendingDelta,
 } from "./session-transcript-deltas";
 import { startSyncStreamLifecycle, type SyncStreamPhase } from "./sync-stream-lifecycle";
+import { refreshDurableInbox } from "./durable-inbox";
 import {
   BACKGROUND_SHELL_FINISHED_EVENT,
   BACKGROUND_SHELL_STARTED_EVENT,
@@ -78,7 +82,9 @@ import {
   SESSION_JOB_UPDATED,
   backgroundShellIdFromToolMetadata,
   readEngineShell,
+  readWorkspaceRunningJob,
   type EngineShell,
+  type WorkspaceRunningJob,
 } from "@/app/lib/background-shell-tasks";
 import {
   addBackgroundShell,
@@ -87,6 +93,7 @@ import {
   settleBackgroundShell,
   useBackgroundShellStore,
 } from "../status/background-shell-store";
+import { replaceBackgroundJob, useBackgroundJobStore } from "../status/background-job-store";
 import { FOLLOW_UP_SETTLED_EVENT, FOLLOW_UP_WAITING_EVENT } from "@/app/lib/opencode-v2-adapter";
 import {
   addWaitingFollowUp,
@@ -124,6 +131,12 @@ type MessageReconcile = {
   finished: Promise<void>;
 };
 
+type BackgroundJobRead = {
+  controller: AbortController;
+  dirty: boolean;
+  updates: Map<string, WorkspaceRunningJob | null>;
+};
+
 type SyncEntry = {
   input: SyncOptions;
   openworkToken: string;
@@ -138,6 +151,7 @@ type SyncEntry = {
   sessionDeletedListeners: ListenerRegistry<NonNullable<SyncOptions["onSessionDeleted"]>>;
   sessionStatusListeners: ListenerRegistry<NonNullable<SyncOptions["onSessionStatus"]>>;
   pendingDeltas: Map<string, { sessionId: string; messageId: string; reasoning: boolean; text: string }>;
+  deltaPartKinds: Map<string, "pending" | "text" | "reasoning" | "hidden">;
   deltaFlushBuffer: PendingDelta[];
   deltaFlushLane: DeltaFlushLane | null;
   cancelDeltaFlush: (() => void) | null;
@@ -157,6 +171,9 @@ type SyncEntry = {
   titleRecovery: SessionTitleRecovery | null;
   shellInfo: Map<string, EngineShell>;
   backgroundShellReads: Set<AbortController>;
+  backgroundJobRead: BackgroundJobRead | null;
+  deletedSessions: Set<string>;
+  unsubscribeBackgroundWork: (() => void) | null;
 };
 
 type DeltaFlushScheduler = (
@@ -351,6 +368,8 @@ async function refreshSessionJobs(workspaceId: string, sessionId?: string) {
   await client.invalidateQueries({ queryKey });
 }
 
+export const sessionContextKey = (workspaceId: string, sessionId: string) =>
+  ["react-session-context", workspaceId, sessionId] as const;
 export const snapshotKey = (workspaceId: string, sessionId: string) =>
   ["react-session-snapshot", workspaceId, sessionId] as const;
 export const transcriptKey = (workspaceId: string, sessionId: string) =>
@@ -486,6 +505,27 @@ function discoverTaskSessions(entry: SyncEntry, parentId: string) {
   }
 }
 
+async function reconcileCloudChildren(entry: SyncEntry, parentId: string, signal?: AbortSignal) {
+  if (!isCloudEngineBaseUrl(entry.input.baseUrl)) return;
+  try {
+    const readSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000);
+    const token = entry.openworkToken;
+    const snapshotStartedAt = Date.now();
+    const children = await readCloudChildren(createSyncClient(entry.input.baseUrl, token), parentId, readSignal);
+    if (readSignal.aborted || token !== entry.openworkToken || entry.input.visibleSessionId !== parentId
+      || !isTrackedSession(entry, parentId) || syncs.get(syncKey(entry.input)) !== entry) return;
+    for (const { info, status } of children) {
+      if (entry.deletedSessions.has(info.id)) continue;
+      applyEvent(entry, entry.input.workspaceId, { type: "session.created", properties: { info } });
+      if (status && isLiveStatus(status)) {
+        seedSessionStatus(entry.input.workspaceId, info.id, status, { snapshotStartedAt, engine: "v2" });
+        void reconcileSessionMessages(entry, info.id);
+      }
+    }
+  } catch {
+  }
+}
+
 function getSessionUpdatedInfo(event: OpencodeEvent) {
   if (event.type !== "session.updated") return null;
   const props = event.properties;
@@ -540,16 +580,6 @@ function questionNotificationText(question: QuestionRequest) {
   return prompt ? `Question: ${prompt}` : undefined;
 }
 
-function latestAssistantMessageId(messages: UIMessage[]) {
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index];
-    if (!message || message.role !== "assistant") continue;
-    if (message.id.startsWith(SYNTHETIC_SESSION_ERROR_MESSAGE_PREFIX)) continue;
-    return message.id;
-  }
-  return null;
-}
-
 function partHasVisibleAssistantOutput(part: Part) {
   if (part.type === "text" && part.synthetic) return false;
   if (part.type === "text" && part.ignored) return false;
@@ -564,8 +594,18 @@ function observedModel(value: unknown) {
   return providerId && modelId ? { providerId, modelId } : undefined;
 }
 
-function observeAnalyticsOutput(baseUrl: string, sessionId: string, messageId: string, text: boolean) {
-  if (taskTurns.output(taskTurnScope(baseUrl, sessionId), messageId, text)) captureOnboardingEvent("onboarding_reply_received");
+function rememberDeltaPartKind(entry: SyncEntry, key: string, part?: Part) {
+  const kinds = entry.deltaPartKinds;
+  const pending = kinds.get(key) === "pending";
+  kinds.delete(key);
+  const kind = !part ? "pending" : part.type === "text" && !part.synthetic && !part.ignored ? "text"
+    : part.type === "reasoning" ? "reasoning" : "hidden";
+  kinds.set(key, kind);
+  if (kinds.size > 1024) {
+    const oldest = kinds.keys().next().value;
+    if (oldest !== undefined) kinds.delete(oldest);
+  }
+  return pending && (kind === "text" || kind === "reasoning");
 }
 
 function clearTrackedSession(input: SyncOptions, entry: SyncEntry, sessionId: string) {
@@ -613,9 +653,7 @@ function clearTrackedSession(input: SyncOptions, entry: SyncEntry, sessionId: st
     queryClient.removeQueries({ queryKey: statusKey(input.workspaceId, sessionId), exact: true });
     queryClient.removeQueries({ queryKey: todoKey(input.workspaceId, sessionId), exact: true });
   }
-  if (entry.refs <= 0 && entry.retainedSessionTimers.size === 0) {
-    disposeWorkspaceSync(syncKey(input), entry);
-  }
+  scheduleWorkspaceDisposal(entry);
 }
 
 function retainSession(input: SyncOptions, entry: SyncEntry, sessionId: string, ttlMs = retainedSessionTtlMs) {
@@ -632,8 +670,41 @@ function retainSession(input: SyncOptions, entry: SyncEntry, sessionId: string, 
   });
 }
 
+function workspaceHasBackgroundWork(entry: SyncEntry) {
+  const { workspaceId, baseUrl } = entry.input;
+  if (!isOpencodeV2BaseUrl(baseUrl)) return false;
+  const shellBook = useBackgroundShellStore.getState().booksByWorkspaceId[workspaceId];
+  const jobs = useBackgroundJobStore.getState().jobsByWorkspaceId[workspaceId] ?? [];
+  return Object.keys(shellBook?.running ?? {}).length > 0 || jobs.some(({ job }) =>
+    job.kind !== "shell" || !shellBook?.settled.includes(job.shellId));
+}
+
+function scheduleWorkspaceDisposal(entry: SyncEntry) {
+  const key = syncKey(entry.input);
+  if (syncs.get(key) !== entry || entry.refs > 0 || entry.retainedSessionTimers.size > 0 || entry.disposeTimer) return;
+  entry.disposeTimer = setTimeout(() => {
+    entry.disposeTimer = null;
+    if (entry.refs > 0 || entry.retainedSessionTimers.size > 0 || entry.backgroundJobRead || entry.backgroundShellReads.size) return;
+    if (workspaceHasBackgroundWork(entry)) {
+      if (!entry.unsubscribeBackgroundWork) {
+        const onChange = () => {
+          if (!workspaceHasBackgroundWork(entry)) scheduleWorkspaceDisposal(entry);
+        };
+        const unsubscribeJobs = useBackgroundJobStore.subscribe(onChange);
+        const unsubscribeShells = useBackgroundShellStore.subscribe(onChange);
+        entry.unsubscribeBackgroundWork = () => { unsubscribeJobs(); unsubscribeShells(); };
+      }
+      return;
+    }
+    disposeWorkspaceSync(key, entry);
+  }, workspaceSyncDisposeGraceMs);
+}
+
 function disposeWorkspaceSync(key: string, entry: SyncEntry) {
-  if (entry.refs > 0) return;
+  if (entry.refs > 0 || syncs.get(key) !== entry) return;
+  syncs.delete(key);
+  entry.unsubscribeBackgroundWork?.();
+  entry.unsubscribeBackgroundWork = null;
   if (entry.disposeTimer) {
     clearTimeout(entry.disposeTimer);
     entry.disposeTimer = null;
@@ -654,6 +725,7 @@ function disposeWorkspaceSync(key: string, entry: SyncEntry) {
   cancelMessageReconciles(entry);
   for (const controller of entry.backgroundShellReads) controller.abort();
   entry.backgroundShellReads.clear();
+  entry.backgroundJobRead?.controller.abort();
   entry.shellInfo.clear();
   entry.liveSessionIds.clear();
   entry.runActiveObservedAt.clear();
@@ -661,7 +733,13 @@ function disposeWorkspaceSync(key: string, entry: SyncEntry) {
   entry.gatewayUsageRuns.clear();
   entry.titleRecovery?.dispose();
   entry.dispose();
-  if (syncs.get(key) === entry) syncs.delete(key);
+  const { workspaceId, baseUrl } = entry.input;
+  if (isOpencodeV2BaseUrl(baseUrl) && ![...syncs.values()].some((other) =>
+    other.input.workspaceId === workspaceId && isOpencodeV2BaseUrl(other.input.baseUrl))) {
+    useBackgroundJobStore.getState().update(workspaceId, () => []);
+    useBackgroundShellStore.getState().update(workspaceId, (book) => Object.keys(book.running).length
+      ? { ...book, running: {} } : book);
+  }
 }
 
 function releaseRetainedSessionSoon(input: SyncOptions, entry: SyncEntry, sessionId: string) {
@@ -1046,7 +1124,7 @@ function applyBackgroundShellEvent(entry: SyncEntry, workspaceId: string, event:
   if (event.type === BACKGROUND_SHELL_STARTED_EVENT) {
     const id = stringField(props, "shellID");
     const sessionId = sessionIdFromProperties(props);
-    if (!id || !sessionId) return;
+    if (!id || !sessionId || entry.deletedSessions.has(sessionId)) return;
     const info = entry.shellInfo.get(id);
     const startedAt = typeof props.startedAt === "number" ? props.startedAt : Date.now();
     store.update(workspaceId, (book) => addBackgroundShell(book, {
@@ -1113,7 +1191,7 @@ async function reconcileBackgroundShells(entry: SyncEntry, scope: "all" | string
     const workspaceId = entry.input.workspaceId;
     const records = useSessionActivityStore.getState().recordsByWorkspaceId[workspaceId] ?? {};
     useBackgroundShellStore.getState().update(workspaceId, (book) => resyncBackgroundShells(book, {
-      listed,
+      listed: listed.filter((shell) => !shell.sessionID || !entry.deletedSessions.has(shell.sessionID)),
       startedAt,
       sessionIds: scope === "all" ? "all" : new Set([scope]),
       admit: (shell) => {
@@ -1125,7 +1203,57 @@ async function reconcileBackgroundShells(entry: SyncEntry, scope: "all" | string
   } catch {
   } finally {
     entry.backgroundShellReads.delete(controller);
+    scheduleWorkspaceDisposal(entry);
   }
+}
+
+export async function refreshWorkspaceRunningJobs(input: Pick<SyncOptions, "workspaceId" | "baseUrl">) {
+  if (!isOpencodeV2BaseUrl(input.baseUrl)) return;
+  const key = syncKey(input);
+  const entry = syncs.get(key);
+  if (!entry) return;
+  if (entry.backgroundJobRead) {
+    entry.backgroundJobRead.dirty = true;
+    return;
+  }
+  const controller = new AbortController();
+  const read: BackgroundJobRead = { controller, dirty: false, updates: new Map() };
+  entry.backgroundJobRead = read;
+  try {
+    do {
+      read.dirty = false;
+      read.updates.clear();
+      try {
+        const client = createClientV2(input.baseUrl, undefined, { token: entry.openworkToken });
+        const listed = unwrap(await client.listRunningWorkspaceJobs({
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]),
+        }));
+        if (controller.signal.aborted) return;
+        const unchanged = listed.filter(({ sessionId, job }) => !entry.deletedSessions.has(sessionId) && !read.updates.has(job.id));
+        const updated = [...read.updates.values()].flatMap((job) => job && !entry.deletedSessions.has(job.sessionId) ? [job] : []);
+        useBackgroundJobStore.getState().update(input.workspaceId, () => [...unchanged, ...updated]);
+      } catch {
+      }
+    } while (read.dirty && !controller.signal.aborted);
+  } finally {
+    entry.backgroundJobRead = null;
+    scheduleWorkspaceDisposal(entry);
+  }
+}
+
+function applyJobUpdate(entry: SyncEntry, workspaceId: string, sessionId: string, info: unknown) {
+  if (entry.deletedSessions.has(sessionId)) return;
+  if (info && typeof info === "object" && "id" in info && typeof info.id === "string"
+    && "status" in info && typeof info.status === "string") {
+    const id = info.id;
+    const job = readWorkspaceRunningJob(info);
+    if (info.status !== "running" || job?.sessionId === sessionId) {
+      entry.backgroundJobRead?.updates.set(id, job);
+      useBackgroundJobStore.getState().update(workspaceId, (jobs) => replaceBackgroundJob(jobs, id, job));
+      return;
+    }
+  }
+  void refreshWorkspaceRunningJobs(entry.input);
 }
 
 function applyEvent(entry: SyncEntry, workspaceId: string, event: OpencodeEvent) {
@@ -1133,9 +1261,18 @@ function applyEvent(entry: SyncEntry, workspaceId: string, event: OpencodeEvent)
   const queryClient = getReactQueryClient();
   const input = entry.input;
 
+  if (event.type === "openwork.inbox.changed") {
+    const sessionId = sessionIdFromProperties(event.properties);
+    if (sessionId) void refreshDurableInbox(queryClient, workspaceId, sessionId);
+    return;
+  }
+
   if (event.type === SESSION_JOB_UPDATED) {
     const sessionId = sessionIdFromProperties(event.properties);
-    if (sessionId) void refreshSessionJobs(workspaceId, sessionId);
+    if (sessionId) {
+      void refreshSessionJobs(workspaceId, sessionId);
+      if (isOpencodeV2BaseUrl(input.baseUrl)) applyJobUpdate(entry, workspaceId, sessionId, eventRecord(event).info);
+    }
     return;
   }
 
@@ -1213,6 +1350,7 @@ function applyEvent(entry: SyncEntry, workspaceId: string, event: OpencodeEvent)
         entry.liveSessionIds.add(sessionId);
         scheduleActiveSessionStatusReconciliation(entry);
         void reconcileSessionPermissions(entry, sessionId);
+        void reconcileSessionQuestions(entry, sessionId);
       }
     }
     return;
@@ -1222,6 +1360,9 @@ function applyEvent(entry: SyncEntry, workspaceId: string, event: OpencodeEvent)
     const session = getSessionCreatedInfo(event);
     if (!session) return;
     if (session.parentID && isTrackedSession(entry, session.parentID)) {
+      if (isCloudEngineBaseUrl(input.baseUrl)) {
+        useSessionActivityStore.getState().linkChild(workspaceId, session.parentID, session.id);
+      }
       admitRelatedSession(entry, session.id);
       discoverTaskSessions(entry, session.id);
     }
@@ -1284,6 +1425,10 @@ function applyEvent(entry: SyncEntry, workspaceId: string, event: OpencodeEvent)
     entry.titleRecovery?.resolve(sessionId);
     useSessionActivityStore.getState().removeSession(workspaceId, sessionId);
     useBackgroundShellStore.getState().update(workspaceId, (book) => clearBackgroundShellSession(book, sessionId));
+    if (isOpencodeV2BaseUrl(input.baseUrl)) {
+      entry.deletedSessions.add(sessionId);
+      useBackgroundJobStore.getState().update(workspaceId, (jobs) => jobs.filter((job) => job.sessionId !== sessionId));
+    }
     useFollowUpDeliveryStore.getState().update(workspaceId, (book) => clearWaitingFollowUps(book, sessionId));
     historyBackgroundShellIds.delete(historyBackgroundShellKey(workspaceId, sessionId));
     useWorkbenchStore.getState().closeTab({ workspaceId, sessionId });
@@ -1303,29 +1448,39 @@ function applyEvent(entry: SyncEntry, workspaceId: string, event: OpencodeEvent)
       const errorPresentation = presentOpencodeSessionError(sessionError, undefined, {
         providerID: failedModel?.providerId, modelID: failedModel?.modelId,
       });
+      if (errorPresentation.gatewayFailure) dispatchProviderCatalogChanged({ baseUrl: entry.input.baseUrl, reason: "model_failure" });
       if (credentialRun) {
+        const active = !credentialRun.failed && !credentialRun.completed;
         credentialRun.failed = true;
-        if (credentialRun.providerId && isProviderCredentialRejection(sessionError)) {
+        if (active && credentialRun.providerId && isProviderCredentialRejection(sessionError)) {
           useProviderCredentialHealth.getState().observe(workspaceId, credentialRun.providerId, "rejected", credentialRun.startedAt);
+        } else if (active && credentialRun.providerId && credentialRun.modelId &&
+          (errorPresentation.kind === "provider-access-denied" || errorPresentation.kind === "provider-payment-required" || errorPresentation.kind === "model-unavailable")) {
+          useProviderCredentialHealth.getState().denyModel(workspaceId, credentialRun.providerId, credentialRun.modelId, credentialRun.startedAt, errorPresentation.kind);
         }
       }
       if (errorPresentation.gatewayUsage) void queryClient.invalidateQueries({ queryKey: gatewayUsageQueryPrefix });
       const errorText = describeOpencodeSessionError(sessionError);
+      const failedMessageId = sessionTurnMessageId(event.properties);
       const terminal = taskTurns.fail(taskTurnScope(entry.input.baseUrl, sessionId),
         (model, routeModel) => taskRunErrorAnalytics(sessionError, errorPresentation, model, routeModel), {
-          messageId: sessionTurnMessageId(event.properties), aborted: errorPresentation.kind === "aborted",
+          messageId: failedMessageId, aborted: errorPresentation.kind === "aborted",
         });
       if (terminal?.outcome === "errored") trackTaskFailed(sessionId, terminal.duration);
       notifyDesktopEvent({ type: "task.failed", sessionId, errorText });
       useSessionActivityStore.getState().setError(workspaceId, sessionId, errorText);
       stopTrackingLiveSession(entry, sessionId);
+      void reconcileSessionQuestions(entry, sessionId);
       if (isTrackedSession(entry, sessionId)) {
         flushSessionDeltas(entry, workspaceId, sessionId);
         void refreshSessionTodos(workspaceId, sessionId);
         queryClient.setQueryData(statusKey(workspaceId, sessionId), idleStatus);
         queryClient.setQueryData<UIMessage[]>(transcriptKey(workspaceId, sessionId), (current = []) => {
-          const turnKey = latestAssistantMessageId(current) ?? sessionId;
-          return upsertMessage(current, createSessionErrorUIMessage(turnKey, errorPresentation));
+          const unlinkedUser = !failedMessageId && current.findLast(message => message.role === "user");
+          const turnKey = failedMessageId || (unlinkedUser ? `${sessionId}:${unlinkedUser.id}` : sessionId);
+          const message = createSessionErrorUIMessage(turnKey, errorPresentation, unlinkedUser ? { parentID: unlinkedUser.id } : undefined);
+          if (terminal?.outcome === "errored") rememberFailedTurn(message, terminal.turnId);
+          return upsertMessage(current, message);
         });
         void queryClient.invalidateQueries({
           queryKey: snapshotKey(workspaceId, sessionId),
@@ -1337,15 +1492,24 @@ function applyEvent(entry: SyncEntry, workspaceId: string, event: OpencodeEvent)
     return;
   }
 
-  if (event.type === "session.next.compaction.started") {
+  if (event.type === "session.next.compaction.started" || event.type === "session.compaction.started"
+    || event.type === "session.compaction.delta") {
     const sessionId = sessionIdFromProperties(event.properties);
-    if (sessionId) useSessionActivityStore.getState().setCompacting(workspaceId, sessionId, true);
+    const activity = useSessionActivityStore.getState();
+    if (sessionId && !activity.recordsByWorkspaceId[workspaceId]?.[sessionId]?.compacting) {
+      activity.setCompacting(workspaceId, sessionId, true);
+    }
     return;
   }
 
-  if (event.type === "session.next.compaction.ended" || event.type === "session.compacted") {
+  if (event.type === "session.next.compaction.ended" || event.type === "session.compacted"
+    || event.type === "session.compaction.ended" || event.type === "session.compaction.failed") {
     const sessionId = sessionIdFromProperties(event.properties);
-    if (sessionId) useSessionActivityStore.getState().setCompacting(workspaceId, sessionId, false);
+    if (sessionId) {
+      const outcome = event.type === "session.compaction.failed" ? "failed" : "completed";
+      useSessionActivityStore.getState().setCompacting(workspaceId, sessionId, false, outcome);
+      void queryClient.invalidateQueries({ queryKey: sessionContextKey(workspaceId, sessionId) });
+    }
     return;
   }
 
@@ -1421,6 +1585,10 @@ function applyEvent(entry: SyncEntry, workspaceId: string, event: OpencodeEvent)
     const question = event.properties as QuestionRequest;
     if (!question?.id || !question.sessionID) return;
     if (queryClient.getQueryData<string[]>(settledQuestionsKey(workspaceId, question.sessionID))?.includes(question.id)) return;
+    if (question.tool && isOrphanedInteraction(question.tool, terminalTranscriptCallIds(workspaceId, question.sessionID))) {
+      settleQuestionState(workspaceId, question.sessionID, question.id);
+      return;
+    }
     notifyDesktopEvent({
       type: "question.asked",
       sessionId: question.sessionID,
@@ -1487,6 +1655,7 @@ function applyEvent(entry: SyncEntry, workspaceId: string, event: OpencodeEvent)
         ...(typeof completed === "number" ? { completed } : {}),
         ...(typeof info.parentID === "string" ? { parentID: info.parentID } : {}),
         ...(replyModelFromInfo(info) ? { replyModel: replyModelFromInfo(info) } : {}),
+        ...(replyStoppedFromInfo(info) ? { stopped: true } : {}),
       } },
       parts: [],
     } satisfies UIMessage;
@@ -1556,18 +1725,21 @@ function applyEvent(entry: SyncEntry, workspaceId: string, event: OpencodeEvent)
     const props = (event.properties ?? {}) as { part?: Part };
     const part = props.part;
     if (!part?.sessionID || !part.messageID) return;
-    if (part.type === "tool") observeTaskTurnTool(taskTurnScope(entry.input.baseUrl, part.sessionID), part);
-    if (partHasVisibleAssistantOutput(part)) {
-      observeAnalyticsOutput(entry.input.baseUrl, part.sessionID, part.messageID, part.type === "text");
+    const pendingKey = JSON.stringify([part.sessionID, part.messageID, part.id]);
+    const pendingOutput = rememberDeltaPartKind(entry, pendingKey, part);
+    const scope = taskTurnScope(input.baseUrl, part.sessionID);
+    if (part.type === "tool") observeTaskTurnTool(scope, part);
+    if (pendingOutput || partHasVisibleAssistantOutput(part)) {
+      taskTurns.output(scope, part.messageID, part.type === "text");
       clearSessionRetry(entry, workspaceId, part.sessionID);
       useSessionActivityStore.getState().markAssistantOutput(workspaceId, part.sessionID, part.messageID);
     }
     if (isTerminalToolPart(part)) settleOrphanedInteractions(workspaceId, part.sessionID, new Set([part.callID]));
     if (!isTrackedSession(entry, part.sessionID)) return;
+    if (isCloudEngineBaseUrl(input.baseUrl)) observeCloudDelegationOutcome(workspaceId, part);
     if (part.type === "tool") observeFeatureTool(entry, part);
     const [mapped, ...attachments] = toUIParts(part);
     if (!mapped) return;
-    const pendingKey = JSON.stringify([part.sessionID, part.messageID, part.id]);
     const pending = entry.pendingDeltas.get(pendingKey);
     const seededPart =
       pending && (mapped.type === "text" || mapped.type === "reasoning")
@@ -1610,7 +1782,17 @@ function applyEvent(entry: SyncEntry, workspaceId: string, event: OpencodeEvent)
       delta?: string;
     };
     if (!props.sessionID || !props.messageID || !props.partID || typeof props.delta !== "string" || !props.delta) return;
-    observeAnalyticsOutput(entry.input.baseUrl, props.sessionID, props.messageID, props.field === "text" && Boolean(props.delta.trim()));
+    if (props.field === "text" && props.delta.trim()) {
+      const key = JSON.stringify([props.sessionID, props.messageID, props.partID]);
+      const kind = entry.deltaPartKinds.get(key);
+      if (!kind) rememberDeltaPartKind(entry, key);
+      if (kind !== "hidden" && kind !== "pending") {
+        const nativeReasoningPart = isOpencodeV2BaseUrl(input.baseUrl)
+          && props.partID.startsWith(`${props.messageID}:reasoning:`);
+        taskTurns.output(taskTurnScope(input.baseUrl, props.sessionID), props.messageID,
+          kind !== "reasoning" && !nativeReasoningPart, kind !== undefined);
+      }
+    }
     const activity = useSessionActivityStore.getState();
     if (activity.recordsByWorkspaceId[workspaceId]?.[props.sessionID]?.runActive) {
       clearSessionRetry(entry, workspaceId, props.sessionID);
@@ -1730,12 +1912,14 @@ function startSync(input: SyncOptions, entry: SyncEntry) {
       applyEvent(entry, input.workspaceId, event);
     },
     onConnected: (signal) => {
+      if (isCloudEngineBaseUrl(input.baseUrl)) {
+        void refreshDurableInbox(getReactQueryClient(), input.workspaceId);
+      }
       if (isOpencodeV2BaseUrl(input.baseUrl)) {
         void refreshSessionJobs(input.workspaceId);
-        for (const sessionId of new Set([...entry.trackedSessionRefs.keys(), ...entry.retainedSessionTimers.keys()])) {
-          reconcileSessionMessages(entry, sessionId);
-        }
+        void reconcileTrackedMessages(entry, signal);
       }
+      if (entry.input.visibleSessionId) void reconcileCloudChildren(entry, entry.input.visibleSessionId, signal);
       void reconcileSessionRunStatuses(entry, input, signal, "connect-reconcile");
     },
     onPhaseChange: (phase) => {
@@ -1799,6 +1983,7 @@ function applySessionRunStatus(
   const observedAt = perfNow();
   if (live) {
     if (!v2 && !wasTrackedLive) taskTurns.running(taskTurnScope(entry.input.baseUrl, sessionId));
+    if (status.type === "retry") taskTurns.automaticRetry(taskTurnScope(entry.input.baseUrl, sessionId));
     trackLiveSession(entry, sessionId, status, options.source ?? "stream");
   } else {
     entry.liveSessionIds.delete(sessionId);
@@ -1824,7 +2009,7 @@ function applySessionRunStatus(
       if (!usageRun.completed) {
         usageRun.completed = true;
         if (usageRun.providerId && !usageRun.failed && (options.completed === true || usageRun.responseCompleted)) {
-          useProviderCredentialHealth.getState().observe(workspaceId, usageRun.providerId, "verified", usageRun.startedAt);
+          useProviderCredentialHealth.getState().observe(workspaceId, usageRun.providerId, "verified", usageRun.startedAt, Date.now(), usageRun.modelId);
         }
         if (usageRun.providerId === null || usageRun.providerId.startsWith("ipr_")) {
           refreshGatewayUsageAfterCompletion(usageRun.scope, usageRun.key);
@@ -1832,6 +2017,10 @@ function applySessionRunStatus(
       }
     }
     if (shouldConvergeTerminal) void reconcileSessionPermissions(entry, sessionId);
+    if (shouldConvergeTerminal || (options.source === "stream"
+      && getReactQueryClient().getQueryData<PendingQuestion[]>(questionKey(workspaceId, sessionId))?.length)) {
+      void reconcileSessionQuestions(entry, sessionId);
+    }
     if (tracked && shouldConvergeTerminal) void refreshSessionTodos(workspaceId, sessionId);
     if (tracked && shouldConvergeTerminal) {
       flushSessionDeltas(entry, workspaceId, sessionId);
@@ -1903,6 +2092,12 @@ async function reconcileSessionMessages(entry: SyncEntry, sessionId: string, mes
         reconcileTranscriptMessages({ currentMessages: current, snapshotMessages: snapshotToUIMessages({ messages }) }),
         queryClient.getQueryData<OpenworkSessionHistory>(snapshotKey(workspaceId, sessionId))?.session.revert?.messageID,
       ));
+      if (isCloudEngineBaseUrl(entry.input.baseUrl)) {
+        for (const { parts } of messages) for (const part of parts) observeCloudDelegationOutcome(workspaceId, part);
+        useSessionActivityStore.getState().observeTranscript(workspaceId, sessionId,
+          queryClient.getQueryData<UIMessage[]>(transcriptKey(workspaceId, sessionId)) ?? []);
+        discoverTaskSessions(entry, sessionId);
+      }
       settleOrphanedInteractions(workspaceId, sessionId, terminalToolCallIds(messages));
       if (!messageId) {
         const recovered = new Set(messages.map(({ info }) => info.id));
@@ -1931,8 +2126,27 @@ async function reconcileSessionMessages(entry: SyncEntry, sessionId: string, mes
   return read.finished;
 }
 
-async function reconcileSessionQuestions(entry: SyncEntry, sessionId: string) {
-  if (!isOpencodeV2BaseUrl(entry.input.baseUrl)) return;
+async function reconcileTrackedMessages(entry: SyncEntry, signal: AbortSignal) {
+  const tracked = new Set([...entry.trackedSessionRefs.keys(), ...entry.retainedSessionTimers.keys()]);
+  const waiting: string[] = [];
+  for (const sessionId of tracked) {
+    const loaded = getReactQueryClient().getQueryData(transcriptKey(entry.input.workspaceId, sessionId)) !== undefined;
+    if (loaded || sessionId === entry.input.visibleSessionId) void reconcileSessionMessages(entry, sessionId);
+    else waiting.push(sessionId);
+  }
+  await Promise.allSettled([waiting, waiting].map(async (queue) => {
+    for (let sessionId = queue.shift(); sessionId !== undefined; sessionId = queue.shift()) {
+      await whenIdle(signal);
+      await reconcileSessionMessages(entry, sessionId);
+    }
+  }));
+}
+
+async function listLegacyQuestions(entry: SyncEntry, signal: AbortSignal) {
+  return unwrap(await createSyncClient(entry.input.baseUrl, entry.openworkToken).question.list(undefined, { signal }));
+}
+
+async function reconcileSessionQuestions(entry: SyncEntry, sessionId: string, readLegacy?: () => Promise<QuestionRequest[]>) {
   entry.questionReconciles.get(sessionId)?.abort();
   const controller = new AbortController();
   entry.questionReconciles.set(sessionId, controller);
@@ -1940,8 +2154,11 @@ async function reconcileSessionQuestions(entry: SyncEntry, sessionId: string) {
   const snapshotStartedAt = Date.now();
   const snapshotRevision = getReactQueryClient().getQueryState(questionKey(workspaceId, sessionId))?.dataUpdateCount ?? 0;
   try {
-    const questions = unwrap(await createClientV2(entry.input.baseUrl, undefined, { token: entry.openworkToken })
-      .listSessionQuestions({ sessionID: sessionId }, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]) }));
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
+    const questions = isOpencodeV2BaseUrl(entry.input.baseUrl)
+      ? unwrap(await createClientV2(entry.input.baseUrl, undefined, { token: entry.openworkToken })
+        .listSessionQuestions({ sessionID: sessionId }, { signal }))
+      : await (readLegacy?.() ?? listLegacyQuestions(entry, signal));
     if (controller.signal.aborted || syncs.get(syncKey(entry.input)) !== entry) return;
     seedQuestionState(workspaceId, sessionId, questions, { snapshotStartedAt, snapshotRevision });
   } catch {
@@ -1989,11 +2206,14 @@ async function reconcileSessionRunStatuses(
   const sequenceRevision = entry.nativeSequenceRevision;
   const workspaceRecordsOwned = !hasActiveOtherEngineSync(entry);
   if (source === "connect-reconcile") {
+    void refreshWorkspaceRunningJobs(input);
     const records = useSessionActivityStore.getState().recordsByWorkspaceId[input.workspaceId] ?? {};
     const candidates = workspaceRecordsOwned ? Object.keys(records) : [];
+    let legacyQuestions: Promise<QuestionRequest[]> | undefined;
+    const readLegacy = () => legacyQuestions ??= listLegacyQuestions(entry, AbortSignal.any([signal, AbortSignal.timeout(10_000)]));
     for (const sessionId of new Set([...candidates, ...entry.trackedSessionRefs.keys(), ...entry.retainedSessionTimers.keys()])) {
       void reconcileSessionPermissions(entry, sessionId);
-      void reconcileSessionQuestions(entry, sessionId);
+      void reconcileSessionQuestions(entry, sessionId, readLegacy);
       void refreshSessionTodos(input.workspaceId, sessionId);
     }
   }
@@ -2133,6 +2353,8 @@ export function ensureWorkspaceSessionSync(input: SyncOptions) {
       clearTimeout(existing.disposeTimer);
       existing.disposeTimer = null;
     }
+    existing.unsubscribeBackgroundWork?.();
+    existing.unsubscribeBackgroundWork = null;
     retainListener(existing.sessionCreatedListeners, input.onSessionCreated);
     retainListener(existing.sessionUpdatedListeners, input.onSessionUpdated);
     retainListener(existing.sessionDeletedListeners, input.onSessionDeleted);
@@ -2156,6 +2378,7 @@ export function ensureWorkspaceSessionSync(input: SyncOptions) {
     sessionDeletedListeners: createListenerRegistry(input.onSessionDeleted),
     sessionStatusListeners: createListenerRegistry(input.onSessionStatus),
     pendingDeltas: new Map(),
+    deltaPartKinds: new Map(),
     deltaFlushBuffer: [],
     deltaFlushLane: null,
     cancelDeltaFlush: null,
@@ -2175,6 +2398,9 @@ export function ensureWorkspaceSessionSync(input: SyncOptions) {
     titleRecovery: null,
     shellInfo: new Map(),
     backgroundShellReads: new Set(),
+    backgroundJobRead: null,
+    deletedSessions: new Set(),
+    unsubscribeBackgroundWork: null,
   };
   created.titleRecovery = createSessionTitleRecovery({
     fetch: async (sessionId) => {
@@ -2229,16 +2455,14 @@ function releaseWorkspaceSessionSync(input: SyncOptions) {
   releaseListener(existing.sessionStatusListeners, input.onSessionStatus);
   existing.refs = Math.max(0, existing.refs - 1);
   if (existing.refs > 0) return;
+  if (hasActiveOtherEngineSync(existing)) {
+    disposeWorkspaceSync(key, existing);
+    return;
+  }
   for (const sessionId of existing.liveSessionIds) {
     if (!isTrackedSession(existing, sessionId)) retainSession(input, existing, sessionId);
   }
-  if (existing.retainedSessionTimers.size > 0 || existing.disposeTimer) return;
-  existing.disposeTimer = setTimeout(() => {
-    existing.disposeTimer = null;
-    if (existing.refs === 0 && existing.retainedSessionTimers.size === 0) {
-      disposeWorkspaceSync(key, existing);
-    }
-  }, workspaceSyncDisposeGraceMs);
+  scheduleWorkspaceDisposal(existing);
 }
 
 export function seedSessionStatus(
@@ -2301,8 +2525,14 @@ async function refreshSessionTodos(workspaceId: string, sessionId: string) {
   await queryClient.invalidateQueries({ queryKey });
 }
 
+export function recentSessionRejection(workspaceId: string, baseUrl: string, model: { providerID: string; modelID: string }) {
+  const scope = useProviderCredentialHealth.getState().workspaceScopes[workspaceId];
+  if (scope && scope !== providerCredentialScope(baseUrl)) return;
+  return recentProviderRejection(workspaceId, model.providerID, model.modelID);
+}
+
 export function observeProviderCredentialMessages(workspaceId: string, messages: ReadonlyArray<{
-  info: { role: string; providerID?: string; time?: { created?: number; completed?: number }; finish?: string; error?: unknown };
+  info: { role: string; providerID?: string; modelID?: string; time?: { created?: number; completed?: number }; finish?: string; error?: unknown };
 }>) {
   for (const { info } of messages) {
     if (info.role !== "assistant" || !info.providerID || !info.time?.created) continue;
@@ -2310,7 +2540,7 @@ export function observeProviderCredentialMessages(workspaceId: string, messages:
     if (info.error && isProviderCredentialRejection(info.error)) {
       useProviderCredentialHealth.getState().observe(workspaceId, info.providerID, "rejected", info.time.created, observedAt);
     } else if (!info.error && info.time.completed && info.finish && !["error", "aborted"].includes(info.finish)) {
-      useProviderCredentialHealth.getState().observe(workspaceId, info.providerID, "verified", info.time.created, observedAt);
+      useProviderCredentialHealth.getState().observe(workspaceId, info.providerID, "verified", info.time.created, observedAt, info.modelID);
     }
   }
 }
@@ -2330,6 +2560,9 @@ export function seedSessionState(
     if (entry.input.workspaceId !== workspaceId) continue;
     if (!options.preview && (!options.engine || syncEngine(entry.input.baseUrl) === options.engine)) {
       observeTaskTurnSnapshot(entry.input.baseUrl, snapshot);
+      if (isCloudEngineBaseUrl(entry.input.baseUrl)) {
+        for (const { parts } of snapshot.messages) for (const part of parts) observeCloudDelegationOutcome(workspaceId, part);
+      }
     }
     flushSessionDeltas(entry, workspaceId, snapshot.session.id);
     if (entry.pendingDeltas.size === 0) continue;
@@ -2462,6 +2695,7 @@ export function trackWorkspaceSessionSync(input: SyncOptions, sessionId: string 
     (entry.trackedSessionRefs.get(normalizedSessionId) ?? 0) + 1,
   );
   discoverTaskSessions(entry, normalizedSessionId);
+  if (entry.input.visibleSessionId === normalizedSessionId) void reconcileCloudChildren(entry, normalizedSessionId);
 
   return () => {
     const current = entry.trackedSessionRefs.get(normalizedSessionId) ?? 0;
@@ -2503,6 +2737,7 @@ export function __createWorkspaceSessionSyncForTest(input: SyncOptions) {
     sessionDeletedListeners: createListenerRegistry(input.onSessionDeleted),
     sessionStatusListeners: createListenerRegistry(input.onSessionStatus),
     pendingDeltas: new Map(),
+    deltaPartKinds: new Map(),
     deltaFlushBuffer: [],
     deltaFlushLane: null,
     cancelDeltaFlush: null,
@@ -2522,21 +2757,19 @@ export function __createWorkspaceSessionSyncForTest(input: SyncOptions) {
     titleRecovery: null,
     shellInfo: new Map(),
     backgroundShellReads: new Set(),
+    backgroundJobRead: null,
+    deletedSessions: new Set(),
+    unsubscribeBackgroundWork: null,
   });
   return () => {
     const entry = syncs.get(key);
-    if (entry) {
-      for (const { timer } of entry.retainedSessionTimers.values()) clearTimeout(timer);
-      if (entry.statusReconcileTimer) clearTimeout(entry.statusReconcileTimer);
-      entry.statusReconcileAbort?.abort();
-      for (const controller of entry.permissionReconciles.values()) controller.abort();
-      for (const controller of entry.questionReconciles.values()) controller.abort();
-      cancelMessageReconciles(entry);
-      for (const controller of entry.backgroundShellReads) controller.abort();
-    }
-    syncs.delete(key);
+    if (!entry) return;
+    entry.refs = 0;
+    disposeWorkspaceSync(key, entry);
   };
 }
+
+export { releaseWorkspaceSessionSync as __releaseWorkspaceSessionSyncForTest };
 
 export function __applySessionSyncEventForTest(input: SyncOptions, event: OpencodeEvent) {
   const entry = syncs.get(syncKey(input));

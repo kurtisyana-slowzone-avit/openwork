@@ -3,7 +3,7 @@ import Redis from "ioredis"
 import { appLogger } from "../observability/logger.js"
 
 type Listener = () => void
-type ChannelName = "work" | "request_done" | "command_updated" | "user_update" | "computer_command_updated" | "computer_command_available" | "automation_notification"
+type ChannelName = "work" | "request_done" | "command_updated" | "cloud_chat_changed" | "user_update" | "computer_command_updated" | "computer_command_available" | "automation_notification" | "extension_workspace"
 
 const REDIS_CHANNEL = "openwork:remote-session-signal:v1"
 const INSTANCE_ID = randomUUID()
@@ -40,10 +40,12 @@ const hubs: Record<ChannelName, ReturnType<typeof createSignalHub>> = {
   work: createSignalHub("work"),
   request_done: createSignalHub("request_done"),
   command_updated: createSignalHub("command_updated"),
+  cloud_chat_changed: createSignalHub("cloud_chat_changed"),
   user_update: createSignalHub("user_update"),
   computer_command_updated: createSignalHub("computer_command_updated"),
   computer_command_available: createSignalHub("computer_command_available"),
   automation_notification: createSignalHub("automation_notification"),
+  extension_workspace: createSignalHub("extension_workspace"),
 }
 
 type PubSubState = {
@@ -55,6 +57,28 @@ type PubSubState = {
 
 let pubSub: PubSubState | null = null
 let configuredRedisUrl: string | null = null
+
+const localFiles = new Map<string, Uint8Array>()
+const fileLifetimeSeconds = 60
+
+export async function deliverComputerFile(commandId: string, bytes: Uint8Array) {
+  const key = `computer-file:v1:${commandId}`
+  if (pubSub) {
+    await pubSub.pub.set(key, Buffer.from(bytes), "EX", fileLifetimeSeconds)
+    return
+  }
+  if (localFiles.size >= 8) throw new Error("Too many pending file transfers")
+  localFiles.set(key, bytes)
+  setTimeout(() => localFiles.delete(key), fileLifetimeSeconds * 1000).unref()
+}
+
+export async function takeComputerFile(commandId: string) {
+  const key = `computer-file:v1:${commandId}`
+  if (pubSub) return pubSub.pub.getdelBuffer(key)
+  const bytes = localFiles.get(key)
+  localFiles.delete(key)
+  return bytes
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -68,7 +92,7 @@ function parseSignalPayload(raw: string): { channel: ChannelName; key: string; o
     const key = parsed.key
     const origin = parsed.origin
     if (
-      (channel === "work" || channel === "request_done" || channel === "command_updated" || channel === "user_update" || channel === "computer_command_updated" || channel === "computer_command_available" || channel === "automation_notification")
+      (channel === "work" || channel === "request_done" || channel === "command_updated" || channel === "cloud_chat_changed" || channel === "user_update" || channel === "computer_command_updated" || channel === "computer_command_available" || channel === "automation_notification" || channel === "extension_workspace")
       && typeof key === "string"
       && typeof origin === "string"
     ) {
@@ -145,6 +169,20 @@ function pairKey(left: string, right: string): string {
   return `${left}\0${right}`
 }
 
+type SharedResource = { organizationId: string; extensionId: string; workspaceId: string }
+
+function resourceKey(scope: SharedResource) {
+  return JSON.stringify([scope.organizationId, scope.extensionId, scope.workspaceId])
+}
+
+export function onWorkspaceChange(scope: SharedResource, listener: Listener) {
+  return hubs.extension_workspace.on(resourceKey(scope), listener)
+}
+
+export function signalWorkspaceChange(scope: SharedResource) {
+  emit("extension_workspace", resourceKey(scope))
+}
+
 export function onRemoteSessionWork(organizationId: string, ownerMemberId: string, listener: Listener): () => void {
   return hubs.work.on(pairKey(organizationId, ownerMemberId), listener)
 }
@@ -167,6 +205,20 @@ export function onRemoteSessionCommandUpdated(commandId: string, listener: Liste
 
 export function signalRemoteSessionCommandUpdated(commandId: string): void {
   emit("command_updated", commandId)
+}
+
+type ChatOwner = { organizationId: string; userId: string }
+
+function chatKey(owner: ChatOwner, sessionId: string) {
+  return JSON.stringify([owner.organizationId, owner.userId, sessionId])
+}
+
+export function onCloudChatChanged(owner: ChatOwner, sessionId: string, listener: Listener) {
+  return hubs.cloud_chat_changed.on(chatKey(owner, sessionId), listener)
+}
+
+export function signalCloudChatChanged(owner: ChatOwner, sessionId: string) {
+  emit("cloud_chat_changed", chatKey(owner, sessionId))
 }
 
 export function onRemoteSessionUserUpdate(organizationId: string, userId: string, listener: Listener): () => void {

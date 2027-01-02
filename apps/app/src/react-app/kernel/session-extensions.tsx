@@ -1,5 +1,6 @@
 import { createContext, useContext, type ComponentType, type ReactNode } from "react";
 import type { DynamicToolUIPart } from "ai";
+import type { AutomationChatCards } from "@/components/chat/message-list-provider";
 import type { ConnectionAuthentication } from "./connection-authentication";
 
 export type SessionProposalCardProps = {
@@ -9,6 +10,8 @@ export type SessionProposalCardProps = {
   latest: boolean;
   readOnly: boolean;
   setPrompt: (text: string) => void;
+  submitPrompt: (text: string) => Promise<boolean>;
+  submitPromptDisabled?: boolean;
 };
 
 export type SessionGreetingProps = {
@@ -54,6 +57,7 @@ export type SessionExtensions = {
   Panel: ComponentType<{ sessionId: string | null; compact?: boolean; framed?: boolean; titlebar?: boolean }>;
   sidePane?: SessionSidePaneExtension;
   proposalCards: boolean;
+  automationCards?: AutomationChatCards;
   ownedSessionIds: ReadonlySet<string>;
   hiddenSidebarSessionIds: ReadonlySet<string>;
   composerPlaceholders: ReadonlyMap<string, string>;
@@ -90,3 +94,5 @@ export const SessionExtensionsProvider = SessionExtensionsContext.Provider;
 export function useSessionExtensions(): SessionExtensions {
   return useContext(SessionExtensionsContext);
 }
+
+export const AUTOMATION_SESSION_TITLE_PREFIX = "Automation: ";

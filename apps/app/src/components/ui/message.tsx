@@ -1,4 +1,7 @@
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
+import { Button } from "@/components/ui/button"
+import { PublicPart } from "@openwork/ui/modules"
+import { Check, Copy } from "lucide-react"
 import {
   Tooltip,
   TooltipContent,
@@ -50,6 +53,7 @@ export type MessageContentProps = {
   children: React.ReactNode
   markdown?: boolean
   isStreaming?: boolean
+  finalAssistantReply?: boolean
   sessionReferences?: boolean
   highlightQuery?: string
   githubReferences?: boolean
@@ -63,6 +67,7 @@ const MessageContent = ({
   markdown = false,
   className,
   isStreaming,
+  finalAssistantReply,
   sessionReferences,
   highlightQuery,
   githubReferences,
@@ -76,6 +81,7 @@ const MessageContent = ({
         className={cn(messageContentClassName, className)}
         text={children as string}
         streaming={isStreaming}
+        finalAssistantReply={finalAssistantReply}
         sessionReferences={sessionReferences}
         highlightQuery={highlightQuery}
         githubReferences={githubReferences}
@@ -135,6 +141,20 @@ const MessageAction = ({
         {tooltip}
       </TooltipContent>
     </Tooltip>
+  )
+}
+
+export function MessageCopyControl({ copied, onCopy }: { copied: boolean; onCopy: () => void }) {
+  return (
+    <PublicPart path="chat.message.actions.copy" value={{ label: "Copy message", title: "Copy", Icon: Copy, copied }}>
+      {({ label, title, Icon }) => (
+        <MessageAction tooltip={copied ? "Copied!" : title}>
+          <Button variant="ghost" size="icon" aria-label={label} onClick={() => void onCopy()}>
+            {copied ? <Check /> : <Icon />}
+          </Button>
+        </MessageAction>
+      )}
+    </PublicPart>
   )
 }
 

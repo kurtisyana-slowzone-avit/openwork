@@ -3,12 +3,13 @@
 import Link from "next/link";
 import { useMemo, useState, type ReactNode } from "react";
 import { Plus, Sparkles } from "lucide-react";
+import { PublicPart } from "@openwork/ui/modules";
 import { DenBrandMark } from "../../_components/ui/brand-mark";
 import { DenButton, buttonVariants } from "../../_components/ui/button";
-import { AUTOMATION_CARD_CLASS, CARD_TITLE_CLASS, SECTION_TITLE_CLASS } from "../../_components/ui/dashboard-styles";
+import { AUTOMATION_CARD_CLASS, CARD_TITLE_CLASS } from "../../_components/ui/dashboard-styles";
 import { DenNotice } from "../../_components/ui/notice";
 import { autoRouterModelName, type AutoRouter, type AutoRouterRoutingState } from "@openwork/types/den/auto-router";
-import { getAiGatewayProviderRoute, getAiGatewaySmartRouterRoute, getNewAiGatewayProviderRoute } from "../../_lib/den-org";
+import { getAiGatewayProviderRoute, getAiGatewaySmartRouterRoute, getNewAiGatewayProviderRoute, getOrgAccessFlags, getOrgSettingsRoute, orgFeatureEnabled } from "../../_lib/den-org";
 import { useOrgDashboard } from "../_providers/org-dashboard-provider";
 import { useAutoRouters } from "./auto-router-data";
 import { assignmentIsEmpty, assignmentSummary } from "./auto-router-model";
@@ -30,26 +31,49 @@ const MUTED = "text-[color:var(--dls-text-secondary)]";
 
 type RowStatus = { label: string; tone: DeviceTone };
 
-function ProviderLanes({ models, audience, nobody, audienceTestId, status, open }: {
+function ProviderLanes({ kind, models, audience, nobody, status, href, name, openLabel }: {
+  kind: "provider" | "router";
   models: string;
   audience: string;
   nobody: boolean;
-  audienceTestId: string;
   status: RowStatus;
-  open: ReactNode;
+  href: string;
+  name: string;
+  openLabel: "Manage" | "Manage access" | "Set up";
 }) {
+  const prefix = kind === "provider" ? "gateway-provider" : "auto-router";
+  const nativeLabel = openLabel === "Manage access" ? `Manage access to ${name}` : `Manage ${name}`;
   return <>
-    <RowLane lane={GATEWAY_LANE.models} className={MUTED}>{models}</RowLane>
+    <RowLane lane={GATEWAY_LANE.models} className={MUTED}>
+      <PublicPart path="dashboard.gateway.providers.row.models" value={{ kind }}>{models}</PublicPart>
+    </RowLane>
     <RowLane lane={GATEWAY_LANE.audience} className={`truncate ${MUTED}`} title={nobody ? undefined : audience}>
-      <span data-testid={audienceTestId}>{nobody ? "No one yet" : audience}</span>
+      <PublicPart path="dashboard.gateway.providers.row.audience" value={{ kind }}>
+        <span data-testid={`${prefix}-audience`}>{nobody ? "No one yet" : audience}</span>
+      </PublicPart>
     </RowLane>
     <RowLane lane={GATEWAY_LANE.status} className="items-center">
-      <span className="inline-flex min-w-0 items-center gap-2" aria-label={`Status: ${status.label}`} data-status={status.tone}>
-        <StatusDot tone={status.tone} />
-        <span className="truncate">{status.label}</span>
-      </span>
+      <PublicPart path="dashboard.gateway.providers.row.status" value={{ kind }}>
+        <span className="inline-flex min-w-0 items-center gap-2" aria-label={`Status: ${status.label}`} data-status={status.tone}>
+          <StatusDot tone={status.tone} />
+          <span className="truncate">{status.label}</span>
+        </span>
+      </PublicPart>
     </RowLane>
-    <RowLane lane={GATEWAY_LANE.open}>{open}</RowLane>
+    <RowLane lane={GATEWAY_LANE.open}>
+      <PublicPart path="dashboard.gateway.providers.row.manage" value={{ kind, label: openLabel }}>
+        {({ label }) => (
+          <Link
+            href={href}
+            data-testid={`${prefix}-open`}
+            aria-label={label === openLabel ? nativeLabel : `${label} ${name}`}
+            className={buttonVariants({ variant: "secondary", size: "sm" })}
+          >
+            {label}
+          </Link>
+        )}
+      </PublicPart>
+    </RowLane>
   </>;
 }
 
@@ -65,9 +89,10 @@ export function ProviderRow({ provider, orgSlug, orgContext }: {
   orgSlug: string | null;
   orgContext: ReturnType<typeof useOrgDashboard>["orgContext"];
 }) {
+  const focused = orgFeatureEnabled(orgContext, "onboardingImprovement");
   const accessGroupId = provider.litellm ? liteLlmAccessGroupId(provider) : provider.truefoundry ? trueFoundryAccessGroupId(provider) : null;
   const audience = describeGatewayAccess(accessGroupId ? { ...provider, accessGrants: (provider.accessGrants ?? []).filter((grant) => grant.modelGroupId === accessGroupId) } : provider, {
-    organization: null,
+    organization: focused ? orgContext?.organization.name ?? null : null,
     teamName: (teamId) => orgContext?.teams.find((team) => team.id === teamId)?.name,
     memberName: (memberId) => orgContext?.members.find((member) => member.id === memberId)?.user.name,
   });
@@ -82,9 +107,12 @@ export function ProviderRow({ provider, orgSlug, orgContext }: {
     : litellm ? litellm.hasSyncKey && (litellm.mode === "member" || provider.credentialStatus === "ready")
       : truefoundry ? truefoundry.hasAdminKey
         : provider.credentialStatus === "ready" || memberSignInConfigured || sets.some((set) => set.credentialMode === "org" && set.credentialStatus === "ready");
-  const ready = provider.status === "active" && keyReady && !syncError && !nobody;
+  const problem = sets.find(set => set.credentialMode === "org" && set.status === "active" && set.problem)?.problem;
+  const ready = provider.status === "active" && keyReady && !syncError && !nobody && !problem;
   const status: RowStatus = provider.status === "disabled"
     ? { label: "Off", tone: "neutral" }
+    : problem
+      ? { label: problem === "key_rejected" ? "Key rejected" : problem === "out_of_credit" ? "Out of credit" : "Sign in again", tone: "warning" }
     : syncError
       ? { label: "Sync failed", tone: "warning" }
       : !keyReady
@@ -92,33 +120,36 @@ export function ProviderRow({ provider, orgSlug, orgContext }: {
       : nobody
         ? { label: "Give access", tone: "warning" }
         : { label: "Ready", tone: "success" };
+  const href = getAiGatewayProviderRoute(orgSlug, provider.id) + (focused && ready && !customProvider && !litellm && !truefoundry ? "#gateway-access-heading" : "");
   return (
-    <GatewayRow
-      rowTestId="gateway-provider-row"
-      lead={<DenBrandMark
-        name={customProvider ? provider.name : provider.providerId}
-        simpleIconSlug={customProvider ? undefined : getProviderIconSlug(provider.providerId)}
-        serviceUrl={customProvider ? null : litellm ? LITELLM_DOC_URL : truefoundry ? TRUEFOUNDRY_DOC_URL : getProviderDocUrl(provider.providerConfig)}
-        className="size-8 shrink-0 rounded-lg"
-        imageClassName="h-4 w-4"
-      />}
-      name={provider.name}
-      lanes={<ProviderLanes
-        models={modelsLabel(provider)}
-        audience={audience}
-        nobody={nobody}
-        audienceTestId="gateway-provider-audience"
-        status={status}
-        open={<Link
-          href={getAiGatewayProviderRoute(orgSlug, provider.id)}
-          data-testid="gateway-provider-open"
-          aria-label={`Manage ${provider.name}`}
-          className={buttonVariants({ variant: "secondary", size: "sm" })}
-        >
-          {ready ? "Manage" : "Set up"}
-        </Link>}
-      />}
-    />
+    <PublicPart path="dashboard.gateway.providers.row" value={{ kind: "provider" }}>
+      <GatewayRow
+        rowTestId="gateway-provider-row"
+        href={href}
+        stretch
+        lead={<PublicPart path="dashboard.gateway.providers.row.mark" value={{ kind: "provider" }}>
+          <DenBrandMark
+            name={customProvider ? provider.name : provider.providerId}
+            simpleIconSlug={customProvider ? undefined : getProviderIconSlug(provider.providerId)}
+            serviceUrl={customProvider ? null : litellm ? LITELLM_DOC_URL : truefoundry ? TRUEFOUNDRY_DOC_URL : getProviderDocUrl(provider.providerConfig)}
+            className="size-8 shrink-0 rounded-lg"
+            imageClassName="h-4 w-4"
+          />
+        </PublicPart>}
+        name={provider.name}
+        badge={<PublicPart path="dashboard.gateway.providers.row.details" value={{ kind: "provider" }}>{null}</PublicPart>}
+        lanes={<ProviderLanes
+          kind="provider"
+          models={modelsLabel(provider)}
+          audience={audience}
+          nobody={nobody}
+          status={status}
+          href={href}
+          name={provider.name}
+          openLabel={ready ? (focused ? "Manage access" : "Manage") : "Set up"}
+        />}
+      />
+    </PublicPart>
   );
 }
 
@@ -132,41 +163,76 @@ function SmartRouterRow({ router, routing, orgSlug }: { router: AutoRouter; rout
     : nobody
       ? { label: "Give access", tone: "warning" }
       : { label: "Ready", tone: "success" };
+  const href = getAiGatewaySmartRouterRoute(orgSlug, router.id, nobody ? "access" : undefined);
   return (
-    <GatewayRow
-      rowTestId="auto-router-row"
-      rowData={{ "data-router-id": router.id }}
-      lead={<RowTile icon={Sparkles} />}
-      name={name}
-      secondLine="Smart Router"
-      lanes={<ProviderLanes
-        models={router.models.length === 1 ? "1 model" : `${router.models.length} models`}
-        audience={audience}
-        nobody={nobody}
-        audienceTestId="auto-router-audience"
-        status={status}
-        open={<Link
-          href={getAiGatewaySmartRouterRoute(orgSlug, router.id, nobody ? "access" : undefined)}
-          data-testid="auto-router-open"
-          aria-label={`Manage ${name}`}
-          className={buttonVariants({ variant: "secondary", size: "sm" })}
-        >
-          {nobody ? "Set up" : "Manage"}
-        </Link>}
-      />}
-    />
+    <PublicPart path="dashboard.gateway.providers.row" value={{ kind: "router" }}>
+      <GatewayRow
+        rowTestId="auto-router-row"
+        href={href}
+        stretch
+        rowData={{ "data-router-id": router.id }}
+        lead={<PublicPart path="dashboard.gateway.providers.row.mark" value={{ kind: "router" }}>
+          <RowTile icon={Sparkles} />
+        </PublicPart>}
+        name={name}
+        badge={<PublicPart path="dashboard.gateway.providers.row.details" value={{ kind: "router" }}>{null}</PublicPart>}
+        secondLine={<PublicPart path="dashboard.gateway.providers.row.routerType" value={{ label: "Smart Router" }}>
+          {({ label }) => label}
+        </PublicPart>}
+        lanes={<ProviderLanes
+          kind="router"
+          models={router.models.length === 1 ? "1 model" : `${router.models.length} models`}
+          audience={audience}
+          nobody={nobody}
+          status={status}
+          href={href}
+          name={name}
+          openLabel={nobody ? "Set up" : "Manage"}
+        />}
+      />
+    </PublicPart>
   );
 }
 
-function EmptyState({ orgSlug }: { orgSlug: string | null }) {
+function EmptyState({ children }: { children: ReactNode }) {
   return (
     <div data-testid="gateway-providers-empty" className={`${AUTOMATION_CARD_CLASS} flex flex-col items-center gap-4 p-4 py-12 text-center`}>
-      <h2 className={CARD_TITLE_CLASS}>No providers yet</h2>
-      <Link href={getNewAiGatewayProviderRoute(orgSlug)} className={buttonVariants({ variant: "primary", size: "sm" })} data-testid="gateway-provider-create">
-        <Plus className="h-4 w-4" aria-hidden="true" />
-        Add a provider
-      </Link>
+      <PublicPart path="dashboard.gateway.providers.empty" value={{ label: "No providers yet" }}>
+        {({ label }) => <h2 className={CARD_TITLE_CLASS}>{label}</h2>}
+      </PublicPart>
+      {children}
     </div>
+  );
+}
+
+function ProviderColumns() {
+  return (
+    <PublicPart path="dashboard.gateway.providers.columns.provider" value={{ label: "Provider" }}>
+      {({ label: lead }) => (
+        <RowListHeader lead={lead}>
+          <RowLaneLabel lane={GATEWAY_LANE.models}>
+            <PublicPart path="dashboard.gateway.providers.columns.models" value={{ label: "Models" }}>
+              {({ label }) => label}
+            </PublicPart>
+          </RowLaneLabel>
+          <RowLaneLabel lane={GATEWAY_LANE.audience}>
+            <PublicPart path="dashboard.gateway.providers.columns.audience" value={{ label: "Who can use it" }}>
+              {({ label }) => label}
+            </PublicPart>
+          </RowLaneLabel>
+          <RowLaneLabel lane={GATEWAY_LANE.status}>
+            <PublicPart path="dashboard.gateway.providers.columns.status" value={{ label: "Status" }}>
+              {({ label }) => label}
+            </PublicPart>
+          </RowLaneLabel>
+          <span role="columnheader" className={`shrink-0 ${GATEWAY_LANE.open}`}>
+            <PublicPart path="dashboard.gateway.providers.columns.manage" value={{ label: "Manage" }}>
+              {({ label }) => <span className="sr-only">{label}</span>}
+            </PublicPart>
+          </span>
+        </RowListHeader>
+      )}
+    </PublicPart>
   );
 }
 
@@ -187,46 +253,72 @@ export function GatewayProvidersSection() {
   const routing = smartRouters.data?.routing ?? "unknown";
   const canAddSmartRouter = smartRouters.data?.canEdit === true;
   const empty = !busy && !error && inferenceProviders.length === 0;
+  const focused = orgFeatureEnabled(orgContext, "onboardingImprovement");
+  const canSeePolicy = orgContext && getOrgAccessFlags(orgContext.currentMember.role, orgContext.currentMember.isOwner, orgContext.currentMember.permissions).canViewDesktopPolicies;
+  const createProvider = (
+    <PublicPart path="dashboard.gateway.providers.create" value={{ label: "Add a provider", Icon: Plus, empty }}>
+      {({ label, Icon }) => (
+        <Link href={getNewAiGatewayProviderRoute(orgSlug)} className={buttonVariants({ variant: empty ? "primary" : "secondary", size: "sm" })} data-testid="gateway-provider-create">
+          <Icon className="h-4 w-4" aria-hidden="true" />
+          {label}
+        </Link>
+      )}
+    </PublicPart>
+  );
 
   return (
     <div>
-      {error ? <DenNotice message="Could not load your providers. Your saved configuration has not changed." tone="error" presentation="inline" className="mb-6" action={<DenButton size="sm" variant="secondary" onClick={() => void reloadProviders()}>Retry</DenButton>} /> : null}
+      {error ? <DenNotice message="Could not load your providers. Your saved configuration has not changed." tone="error" presentation="inline" className="mb-6" action={
+        <PublicPart path="dashboard.gateway.providers.retry" value={{ label: "Retry" }}>
+          {({ label }) => <DenButton size="sm" variant="secondary" onClick={() => void reloadProviders()}>{label}</DenButton>}
+        </PublicPart>
+      } /> : null}
 
-      {empty ? <div className="mb-6"><GatewayWhoCanUseModels /></div> : null}
-      {empty ? <EmptyState orgSlug={orgSlug} /> : (
+      {!focused && empty ? <div className="mb-6"><GatewayWhoCanUseModels /></div> : null}
+      {empty ? <EmptyState>{createProvider}</EmptyState> : (
         <>
-          <GatewayWhoCanUseModels />
+          {!focused ? <GatewayWhoCanUseModels /> : null}
 
-          <section aria-labelledby="gateway-providers-heading" className="mt-8">
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
-              <h2 id="gateway-providers-heading" className="sr-only">Providers</h2>
-              <FilterInput value={query} onChange={setQuery} className="w-64 max-w-full" />
-              <div className="flex flex-wrap items-center gap-2">
-                {canAddSmartRouter ? <AddSmartRouterButton missingKey={routing === "missing_key"} /> : null}
-                <Link href={getNewAiGatewayProviderRoute(orgSlug)} data-testid="gateway-provider-create" className={buttonVariants({ variant: "secondary", size: "sm" })}>
-                  <Plus className="h-4 w-4" aria-hidden="true" />
-                  Add a provider
-                </Link>
-              </div>
-            </div>
-            <RowList label="Providers" busy={busy} header={<RowListHeader lead="Provider">
-              <RowLaneLabel lane={GATEWAY_LANE.models}>Models</RowLaneLabel>
-              <RowLaneLabel lane={GATEWAY_LANE.audience}>Who can use it</RowLaneLabel>
-              <RowLaneLabel lane={GATEWAY_LANE.status}>Status</RowLaneLabel>
-              <span role="columnheader" className={`shrink-0 ${GATEWAY_LANE.open}`}><span className="sr-only">Manage</span></span>
-            </RowListHeader>}>
-              {busy && inferenceProviders.length === 0 ? <RowListSkeleton rows={3} />
-                : filtered.length === 0 && filteredRouters.length === 0 ? !error && !busy ? <RowListNote>No providers match that filter. Try another name.</RowListNote> : null
-                : (
-                  <>
-                    {filteredRouters.map((router) => <SmartRouterRow key={router.id} router={router} routing={routing} orgSlug={orgSlug} />)}
-                    {filtered.map((provider) => <ProviderRow key={provider.id} provider={provider} orgSlug={orgSlug} orgContext={orgContext} />)}
-                  </>
-                )}
-            </RowList>
-          </section>
+          <PublicPart path="dashboard.gateway.providers.heading" value={{ label: "Providers" }}>
+            {({ label: heading }) => (
+              <section aria-labelledby="gateway-providers-heading" className={focused ? undefined : "mt-8"}>
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+                  <h2 id="gateway-providers-heading" className="sr-only">{heading}</h2>
+                  <PublicPart path="dashboard.gateway.providers.search" value={{ placeholder: "Filter by name" }}>
+                    {({ placeholder }) => <FilterInput placeholder={placeholder} value={query} onChange={setQuery} className="w-64 max-w-full" />}
+                  </PublicPart>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {canAddSmartRouter ? <AddSmartRouterButton missingKey={routing === "missing_key"} /> : null}
+                    {createProvider}
+                  </div>
+                </div>
+                <RowList label={heading} busy={busy} header={<ProviderColumns />}>
+                  {busy && inferenceProviders.length === 0 ? (
+                    <PublicPart path="dashboard.gateway.providers.loading" value={{}}><RowListSkeleton rows={3} /></PublicPart>
+                  ) : filtered.length === 0 && filteredRouters.length === 0 ? !error && !busy ? (
+                    <PublicPart path="dashboard.gateway.providers.noMatches" value={{ label: "No providers match that filter. Try another name." }}>
+                      {({ label }) => <RowListNote>{label}</RowListNote>}
+                    </PublicPart>
+                  ) : null : (
+                    <>
+                      {filteredRouters.map((router) => <SmartRouterRow key={router.id} router={router} routing={routing} orgSlug={orgSlug} />)}
+                      {filtered.map((provider) => <ProviderRow key={provider.id} provider={provider} orgSlug={orgSlug} orgContext={orgContext} />)}
+                    </>
+                  )}
+                </RowList>
+              </section>
+            )}
+          </PublicPart>
         </>
       )}
+      {focused && canSeePolicy ? (
+        <p className={`mt-4 text-xs ${MUTED}`}>
+          Manage personal API keys, local models and Auto in{" "}
+          <PublicPart path="dashboard.gateway.modelAccess.settings" value={{ label: "Model settings" }}>
+            {({ label }) => <Link className="font-medium text-foreground underline underline-offset-2" href={`${getOrgSettingsRoute(orgSlug)}#models`}>{label}</Link>}
+          </PublicPart>.
+        </p>
+      ) : null}
     </div>
   );
 }

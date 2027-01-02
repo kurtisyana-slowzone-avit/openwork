@@ -8,7 +8,7 @@ import {
   isReadToolPart,
   isWriteToolPart,
 } from "./build-in-tools"
-import { fileName, getToolFamily, type AnyToolPart } from "./tool-aggregate"
+import { fileName, getToolFamily, readImagesOf, type AnyToolPart } from "./tool-aggregate"
 import { formatToolCallDuration } from "./tool-call-duration"
 
 export type TextStepStatus = "running" | "waiting" | "unknown" | "failed" | "done"
@@ -68,7 +68,11 @@ const SEARCH_VERBS: Verbs = {
 export function textStepSentence(part: AnyToolPart, status: TextStepStatus): TextSentence {
   if (isBashToolPart(part)) {
     const description = inputString(part, "description")
-    return { verb: t(COMMAND_VERBS[status]), object: description ? sentenceCase(description) : t("text_activity.object_command") }
+    const task = /^(pnpm|npm|yarn|bun)\s+(?:run\s+)?(test|check|build|lint|typecheck|dev)(?=\s|$)/.exec(inputString(part, "command")?.trim() ?? "")
+    const label = task?.[2] === "test" ? "tests" : task?.[2] === "typecheck" ? "a type check"
+      : task?.[2] === "build" ? "a build" : task?.[2] === "lint" ? "the linter"
+      : task?.[2] === "check" ? "project checks" : task?.[2] === "dev" ? "the development server" : t("text_activity.object_command")
+    return { verb: t(COMMAND_VERBS[status]), object: description ? sentenceCase(description) : label }
   }
   if (isGrepToolPart(part) || isGlobToolPart(part)) {
     const pattern = inputString(part, "pattern")
@@ -165,8 +169,10 @@ export function textGroupSummary(parts: AnyToolPart[], tense: "present" | "past"
   const past = tense === "past"
   const segments: TextSentence[] = []
   const files = readPaths.size || readCalls
+  const repeatedImages = readCalls > files && parts.some((part) => readImagesOf(part).length > 0)
   if (files > 0 || searches > 0) {
     const counts: string[] = []
+    if (repeatedImages) counts.push(plural(readCalls, "text_activity.count_reads"))
     if (files > 0) counts.push(plural(files, "text_activity.count_files"))
     if (searches > 0) counts.push(plural(searches, "text_activity.count_searches"))
     segments.push({ verb: t(past ? "text_activity.verb_explored" : "text_activity.verb_exploring"), object: counts.join(", ") })

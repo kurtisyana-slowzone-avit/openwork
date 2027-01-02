@@ -1,6 +1,6 @@
 import { useRef } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { ToolApproval, ToolApprovalDecision } from "@openwork/types/den/tool-permissions";
+import { isToolPermissionsUnavailable, type ToolApproval, type ToolApprovalDecision } from "@openwork/types/den/tool-permissions";
 import { toast } from "sonner";
 
 import { DenApiError, type DenClient } from "@/app/lib/den";
@@ -21,14 +21,31 @@ export function approvalsKey(scope: ToolApprovalsScope | null) {
   return [scope?.denBaseUrl, "tool-approvals", scope?.organizationId, scope?.principal] as const;
 }
 
+export function useCloudToolApprovalsScope(scope: ToolApprovalsScope | null) {
+  const deployment = useQuery({
+    queryKey: [scope?.denBaseUrl, "org-deployment", scope?.organizationId, scope?.principal],
+    queryFn: scope ? () => scope.client.getOrgDeployment(scope.organizationId) : undefined,
+    enabled: scope !== null,
+    staleTime: 5 * 60_000,
+  });
+  return deployment.data === "cloud" ? scope : null;
+}
+
 export function useToolApprovals(scope: ToolApprovalsScope | null, options: { poll?: boolean; completedAt?: number } = {}) {
   const { poll = true, completedAt } = options;
   return useQuery({
     queryKey: approvalsKey(scope),
-    queryFn: scope ? () => scope.client.listToolApprovals(scope.organizationId) : undefined,
+    queryFn: scope ? async () => {
+      try {
+        return await scope.client.listToolApprovals(scope.organizationId);
+      } catch (error) {
+        if (error instanceof DenApiError && isToolPermissionsUnavailable(error.status, error.code)) return null;
+        throw error;
+      }
+    } : undefined,
     enabled: scope !== null,
     refetchOnMount: poll ? true : (query) => completedAt !== undefined && query.state.dataUpdatedAt < completedAt ? "always" : false,
-    refetchInterval: scope && poll ? 10_000 : false,
+    refetchInterval: (query) => scope && poll && query.state.data !== null ? 10_000 : false,
     refetchIntervalInBackground: false,
   });
 }
@@ -95,6 +112,7 @@ export function ChatApprovalDock({
 }) {
   const query = useToolApprovals(scope);
   const approvals = approvalsForSurface(query.data?.items ?? [], "chat");
+  const chatPending = approvals.filter(approval => !approval.context.id?.startsWith("module:")).length;
   const allowedInBatch = useRef(false);
   const handleAfterDecide = async (choice: ToolApprovalDecision, hasMorePending: boolean) => {
     if (choice === "allow_once") allowedInBatch.current = true;
@@ -114,8 +132,8 @@ export function ChatApprovalDock({
           key={approval.id}
           scope={scope}
           approval={approval}
-          hasMorePending={approvals.length > 1}
-          onAfterDecide={onAllowed ? handleAfterDecide : undefined}
+          hasMorePending={chatPending > 1}
+          onAfterDecide={onAllowed && !approval.context.id?.startsWith("module:") ? handleAfterDecide : undefined}
         />
       ))}
     </div>}

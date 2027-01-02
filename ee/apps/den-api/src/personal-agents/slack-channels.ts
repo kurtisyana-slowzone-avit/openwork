@@ -48,7 +48,6 @@ export type PersonalAgentSlackChannel = z.infer<typeof personalAgentSlackChannel
 export const AGENT_SLACK_NO_ACCESS = "You don't have access to this agent."
 export const AGENT_SLACK_NOT_ANSWERING = "This agent isn't answering right now."
 export const AGENT_SLACK_OVER_BUDGET = "This agent reached its budget for the month, so it did not answer."
-export const AGENT_SLACK_NOT_BUILT = "Agents can't answer in Slack channels yet, so nothing was run for this message."
 
 type BindingRow = typeof Binding.$inferSelect
 
@@ -165,7 +164,12 @@ export async function addPersonalAgentSlackChannel(
   const channel = and(eq(Binding.slack_team_id, teamId), eq(Binding.slack_channel_id, channelId))
   try {
     return await db.transaction(async (tx) => {
-      const [existing] = await tx.select().from(Binding).where(channel).limit(1).for("update")
+      const [lockedInstallation] = await tx.select().from(Installation).where(eq(Installation.teamId, teamId)).for("update")
+      if (lockedInstallation?.organizationId !== organizationId || lockedInstallation.botToken !== installation.botToken) {
+        return { status: "slack_not_installed" } as const
+      }
+      const [existing, competing] = await tx.select().from(Binding).where(channel).limit(2).for("update")
+      if (competing) return { status: "channel_taken" } as const
       if (existing) {
         if (existing.organization_id === organizationId && existing.agent_id === agentId) {
           const nextName = channelName ?? existing.channel_name
@@ -262,16 +266,16 @@ export async function claimAgentSlackMention(input: {
   eventId?: string
   messageText?: string
 }, requireCurrentEvent: (tx: PersonalAgentTransaction) => Promise<void>): Promise<AgentSlackMention> {
-  const [binding] = await db.$primary
-    .select({ agentId: Binding.agent_id, displayName: Binding.display_name })
+  const [binding, competing] = await db.$primary
+    .select({ organizationId: Binding.organization_id, agentId: Binding.agent_id, displayName: Binding.display_name })
     .from(Binding)
     .where(and(
-      eq(Binding.organization_id, input.organizationId),
       eq(Binding.slack_team_id, input.teamId),
       eq(Binding.slack_channel_id, input.channelId),
     ))
-    .limit(1)
-  if (!binding || !isDenTypeId("personalAgent", binding.agentId)) return { claimed: false }
+    .limit(2)
+  if (competing) return { claimed: true, outcome: "not_answering", text: AGENT_SLACK_NOT_ANSWERING }
+  if (!binding || binding.organizationId !== input.organizationId || !isDenTypeId("personalAgent", binding.agentId)) return { claimed: false }
   const [speaker] = await db.$primary.select({ memberId: MemberTable.id }).from(Identity)
     .innerJoin(MemberTable, eq(MemberTable.id, Identity.memberId))
     .where(and(
@@ -388,7 +392,7 @@ export async function settleAgentSlackTurn(turnId: string, outcome: { ok: boolea
   await db.update(Turns).set({
     status: outcome.ok ? "succeeded" : "failed",
     reply: outcome.ok ? (outcome.reply ?? null) : null,
-    error: outcome.ok ? null : (outcome.error ?? "slack_channel_run_failed"),
+    error: outcome.ok ? null : (outcome.error ?? "slack_channel_run_failed").slice(0, 160),
     finished_at: new Date(),
   }).where(and(eq(Turns.id, normalizeDenTypeId("personalAgentChatTurn", turnId)), eq(Turns.status, "running")))
 }

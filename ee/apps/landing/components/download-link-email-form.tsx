@@ -9,6 +9,7 @@ type FormState = "idle" | "loading" | "success" | "error";
 
 type Props = {
   phone?: boolean;
+  showBrowserLink?: boolean;
   align?: "start" | "center";
   fallback?: ReactNode;
   className?: string;
@@ -17,7 +18,7 @@ type Props = {
 const CLOUD_URL = "https://app.openworklabs.com";
 const failureMessage = "The link could not be emailed. Try again in a moment.";
 
-export function DownloadLinkEmailForm({ phone, align = "start", fallback, className }: Props) {
+export function DownloadLinkEmailForm({ phone, showBrowserLink = true, align = "start", fallback, className }: Props) {
   const id = useId();
   const [onPhone, setOnPhone] = useState(phone === true);
   const [email, setEmail] = useState("");
@@ -81,7 +82,7 @@ export function DownloadLinkEmailForm({ phone, align = "start", fallback, classN
             />
           </div>
           <label htmlFor={`${id}-email`} className="mb-2 block text-sm font-medium text-[var(--lp-ink)]">
-            OpenWork runs on your computer. Email yourself the download link.
+            Want to try OpenWork Desktop? Email yourself the download link.
           </label>
           <div className="flex flex-col gap-2 sm:flex-row">
             <input
@@ -100,7 +101,7 @@ export function DownloadLinkEmailForm({ phone, align = "start", fallback, classN
               aria-describedby={state === "error" ? `${id}-error` : undefined}
               className="min-h-11 w-full min-w-0 flex-1 rounded-lg border border-[var(--lp-border)] bg-white px-4 py-3 text-base text-[var(--lp-ink)] placeholder:text-[var(--lp-muted)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--lp-ink)] disabled:opacity-60"
             />
-            <button type="submit" disabled={state === "loading"} className="lp-pill-primary shrink-0 justify-center disabled:opacity-60">
+            <button type="submit" disabled={state === "loading"} className={`${phone ? "lp-pill-secondary" : "lp-pill-primary"} shrink-0 justify-center disabled:opacity-60`}>
               Email me the link
             </button>
           </div>
@@ -109,11 +110,13 @@ export function DownloadLinkEmailForm({ phone, align = "start", fallback, classN
           </p>
         </form>
       )}
-      <p className="mt-2 text-[13px] text-[var(--lp-muted)]">
-        <a href={CLOUD_URL} target="_blank" rel="noreferrer" className="underline underline-offset-4">
-          Open in browser instead
-        </a>
-      </p>
+      {showBrowserLink && (
+        <p className="mt-2 text-[13px] text-[var(--lp-muted)]">
+          <a href={CLOUD_URL} target="_blank" rel="noreferrer" className="underline underline-offset-4">
+            Open in browser instead
+          </a>
+        </p>
+      )}
     </div>
   );
 }

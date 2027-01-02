@@ -8,6 +8,8 @@ import type { ComposerMentionKind } from "./composer/mention-encoding";
 export type QueuedComposerItem = {
   id: string;
   draft: ComposerDraft;
+  attachmentNames?: string[];
+  held?: "binding_changed" | "not_sent";
   steer?: { owner: string; generation: number; agent: string | null; order?: number };
 };
 
@@ -20,6 +22,7 @@ export type ComposerPastePart = {
 
 export type ComposerSessionState = {
   draft: string;
+  plainTextOnly?: boolean;
   attachments: ComposerAttachment[];
   mentions: Record<string, ComposerMentionKind>;
   pasteParts: ComposerPastePart[];
@@ -29,6 +32,7 @@ export type ComposerSessionState = {
 export function snapshotComposerSessionState(state: ComposerSessionState): ComposerSessionState {
   return {
     draft: state.draft,
+    ...(state.plainTextOnly ? { plainTextOnly: true } : {}),
     attachments: state.attachments.map((attachment) => ({ ...attachment })),
     mentions: { ...state.mentions },
     pasteParts: state.pasteParts.map((part) => ({ ...part })),
@@ -46,6 +50,7 @@ export type ComposerStateStore = {
     serverMessageId?: string;
     preparedText?: string;
     settled: boolean;
+    heldForDelivery?: boolean;
     autoAccessWall?: AutoAccessWall;
   }[]>;
   settleAutoAccessWall: (owner: string, messageId: string, wall: AutoAccessWall) => void;
@@ -116,7 +121,7 @@ export function restoreFailedComposer(input: {
   const state = useComposerStateStore.getState();
   const existing = failedComposerLocation(state, sessionId, owner, draft);
   if (existing) return existing;
-  if (!composerSessionHasContent(cleared) && state.sessions[sessionId] === cleared && getComposerSessionDraftScope(sessionId) === scope) {
+  if (!draft.plainTextOnly && !composerSessionHasContent(cleared) && state.sessions[sessionId] === cleared && getComposerSessionDraftScope(sessionId) === scope) {
     useComposerStateStore.setState({ sessions: { ...state.sessions, [sessionId]: draft } });
     return "composer";
   }
@@ -238,8 +243,9 @@ export const useComposerStateStore = create<ComposerStateStore>((set) => ({
   requestQueuedDraftSend: (sessionId, id, steer) => set((state) => {
     const current = state.queuedDrafts[sessionId];
     const item = current?.find((item) => item.id === id);
-    if (!current || !item || item.steer) return state;
-    const requested = { ...item, steer: { ...steer, order: ++queuedSteerOrder } };
+    if (!current || !item) return state;
+    if (item.steer && (item.steer.owner !== steer.owner || item.steer.generation !== steer.generation)) return state;
+    const requested = item.steer ? item : { ...item, steer: { ...steer, order: ++queuedSteerOrder } };
     return { queuedDrafts: { ...state.queuedDrafts, [sessionId]: current.map((item) => item.id === id ? requested : item) } };
   }),
   removeQueuedDraft: (sessionId, id) => set((state) => {

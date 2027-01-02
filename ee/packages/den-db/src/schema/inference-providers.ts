@@ -16,6 +16,7 @@ import {
   GATEWAY_PROVIDER_CREDENTIAL_MODES,
   GATEWAY_PROVIDER_CREDENTIAL_STATUSES,
   GATEWAY_PROVIDER_STATUSES,
+  type GatewayModelProfile,
 } from "@openwork/types/den/gateway"
 import type { GatewayAwsSsoSettings } from "@openwork/types/den/inference"
 import {
@@ -136,6 +137,7 @@ export const GatewayModelGroupTable = mysqlTable(
     gateway_provider_id: denTypeIdColumn("inferenceProvider", "gateway_provider_id").notNull(),
     name: varchar("name", { length: 255 }).notNull(),
     description: text("description"),
+    profile: compatJsonColumn<GatewayModelProfile>("profile"),
     status: mysqlEnum("status", GATEWAY_PROVIDER_STATUSES).notNull().default("active"),
     ...timestamps,
   },
@@ -188,6 +190,10 @@ export const GatewayProviderCredentialTable = mysqlTable(
     org_membership_id: denTypeIdColumn("member", "org_membership_id"),
     kind: mysqlEnum("kind", GATEWAY_PROVIDER_CREDENTIAL_KINDS).notNull(),
     secret: encryptedMediumTextColumn("secret").notNull(),
+    secretRevision: varchar("secret_revision", { length: 36 }),
+    health_problem: mysqlEnum("health_problem", ["key_rejected", "out_of_credit", "sign_in_required"]),
+    health_observed_at: timestamp("health_observed_at", { fsp: 3 }),
+    aws_role_key: varchar("aws_role_key", { length: 64 }),
     expires_at: timestamp("expires_at", { fsp: 3 }),
     refreshing_until: timestamp("refreshing_until", { fsp: 3 }),
     last_refreshed_at: timestamp("last_refreshed_at", { fsp: 3 }),
@@ -210,8 +216,14 @@ export const GatewayProviderCredentialTable = mysqlTable(
     ),
     index("gateway_provider_credentials_org_membership_id").on(table.org_membership_id),
     index("gateway_provider_credentials_organization_id").on(table.organization_id),
+    index("gateway_provider_credentials_kind_aws_role").on(table.kind, table.aws_role_key),
   ],
 )
+
+/** One row per cross-account role ever saved; holding it serializes saves of that role across organizations. */
+export const GatewayAwsRoleLockTable = mysqlTable("gateway_aws_role_locks", {
+  role_key: varchar("role_key", { length: 64 }).notNull().primaryKey(),
+})
 
 export const GatewayProviderAccessTable = mysqlTable(
   "gateway_provider_access",

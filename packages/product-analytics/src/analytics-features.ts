@@ -26,6 +26,27 @@ function connectorProperties(identity: ConnectorAnalyticsIdentity): AnalyticsPro
 }
 
 
+const automationFailureCategories = ["auth", "runner", "engine_model", "timeout", "cancelled"] as const;
+const automationFailureStages = ["accept", "runtime", "workspace", "start", "run", "report"] as const;
+const automationFailureDetails = [
+  "runtime_unavailable", "workspace_unavailable", "lease_lost", "connection_action_required", "model_unavailable",
+  "local_rejected", "local_timeout", "local_unreachable", "local_invalid_response",
+  "cloud_rejected", "cloud_timeout", "cloud_unreachable", "cloud_invalid_response",
+  "provider_request_rejected", "provider_credentials", "provider_payment_required", "provider_access_denied", "provider_not_found",
+  "provider_timeout", "provider_rate_limited", "provider_unavailable", "provider_error", "provider_retrying",
+  "context_overflow", "output_limit", "invalid_output",
+  "interrupted", "no_reply", "waiting_permission", "waiting_question", "still_working", "status_unread", "unknown",
+] as const;
+const automationDeliveryFailures = ["rejected", "unreachable", "conflict", "lease_lost"] as const;
+type AutomationFailureCategory = typeof automationFailureCategories[number];
+type AutomationRunDiagnostics = {
+  stage?: typeof automationFailureStages[number];
+  detail?: typeof automationFailureDetails[number];
+  suspended?: boolean;
+  deliveryFailure?: typeof automationDeliveryFailures[number];
+  eventFailure?: typeof automationDeliveryFailures[number];
+};
+
 export function createFeatureAnalytics(capture: Capture) {
   return {
     skillInvoked: (identity: SkillAnalyticsIdentity) => capture("skill_invoked", skillProperties(identity)),
@@ -38,7 +59,17 @@ export function createFeatureAnalytics(capture: Capture) {
     automationProposed: () => capture("automation_proposed", {}),
     automationCreated: (placement: "desktop" | "cloud") => capture("automation_created", { placement }),
     automationRunStarted: (placement: "desktop" | "cloud") => capture("automation_run_started", { placement }),
-    automationRunFinished: (placement: "desktop" | "cloud", outcome: "succeeded" | "failed" | "cancelled") => capture("automation_run_finished", { placement, outcome }),
+    automationRunFinished: (placement: "desktop" | "cloud", outcome: "succeeded" | "failed" | "cancelled",
+      failureCategory?: AutomationFailureCategory, delivered?: boolean, diagnostics: AutomationRunDiagnostics = {}) => capture("automation_run_finished", {
+      placement, outcome,
+      ...(failureCategory && outcome !== "succeeded" ? { failure_category: failureCategory } : {}),
+      ...(diagnostics.stage && outcome === "failed" ? { failure_stage: diagnostics.stage } : {}),
+      ...(diagnostics.detail && outcome === "failed" ? { failure_detail: diagnostics.detail } : {}),
+      ...(diagnostics.suspended === undefined ? {} : { run_suspended: diagnostics.suspended }),
+      ...(delivered === undefined ? {} : { completion_acknowledged: delivered }),
+      ...(diagnostics.deliveryFailure ? { completion_failure: diagnostics.deliveryFailure } : {}),
+      ...(diagnostics.eventFailure ? { event_delivery_failure: diagnostics.eventFailure } : {}),
+    }),
     artifactCreated: () => capture("artifact_created", {}),
     artifactOpened: () => capture("artifact_opened", {}),
     browserOpened: () => capture("browser_opened", {}),
@@ -66,6 +97,14 @@ export function recordDesktopAutomationLifecycle(analytics: FeatureAnalytics, ev
   if (event.phase === "started") analytics.automationRunStarted("desktop");
   if (event.phase !== "finished" || !("outcome" in event)) return;
   if (event.outcome === "succeeded" || event.outcome === "failed" || event.outcome === "cancelled") {
-    analytics.automationRunFinished("desktop", event.outcome);
+    const category = "failureCategory" in event ? automationFailureCategories.find(candidate => candidate === event.failureCategory) : undefined;
+    analytics.automationRunFinished("desktop", event.outcome, category,
+      "delivered" in event && typeof event.delivered === "boolean" ? event.delivered : undefined, {
+        stage: "failureStage" in event ? automationFailureStages.find(candidate => candidate === event.failureStage) : undefined,
+        detail: "failureDetail" in event ? automationFailureDetails.find(candidate => candidate === event.failureDetail) : undefined,
+        suspended: "suspended" in event && typeof event.suspended === "boolean" ? event.suspended : undefined,
+        deliveryFailure: "deliveryFailure" in event ? automationDeliveryFailures.find(candidate => candidate === event.deliveryFailure) : undefined,
+        eventFailure: "eventFailure" in event ? automationDeliveryFailures.find(candidate => candidate === event.eventFailure) : undefined,
+      });
   }
 }

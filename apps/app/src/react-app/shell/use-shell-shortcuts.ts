@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { useDesktopFeature } from "@/react-app/domains/session/status/use-desktop-feature";
 import { actionKeys, useActionShortcutsStore } from "../kernel/app-actions";
 import { usePlatform } from "../kernel/platform";
@@ -54,12 +54,31 @@ export function useCommandPaletteShortcut(enabled = true) {
   });
 
   useEffect(() => {
+    if (!enabled) return;
     const handler = (event: KeyboardEvent) => handleCommandPaletteShortcut(event);
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, []);
+  }, [enabled]);
 
   return { commandPaletteOpen, setCommandPaletteOpen };
+}
+
+export function useNewSessionShortcut(onCreate?: () => void) {
+  const platform = usePlatform();
+  const enabled = Boolean(onCreate);
+  const handle = useEffectEvent((event: KeyboardEvent) => {
+    if (!onCreate || event.defaultPrevented) return;
+    if (!isNewSessionShortcut(event, resolveSessionNumberShortcutOs(platform.os, navigator.platform))) return;
+    if (hasSessionNumberShortcutOwner(document)) return;
+    event.preventDefault();
+    if (!event.repeat) onCreate();
+  });
+  useEffect(() => {
+    if (!enabled) return;
+    const handler = (event: KeyboardEvent) => handle(event);
+    window.addEventListener("keydown", handler, true);
+    return () => window.removeEventListener("keydown", handler, true);
+  }, [enabled]);
 }
 
 export function useShellShortcuts(input: UseShellShortcutsInput) {
@@ -179,13 +198,7 @@ export function useShellShortcuts(input: UseShellShortcutsInput) {
     }
   });
 
-  const handleNewSessionKeyDown = useEffectEvent((event: KeyboardEvent) => {
-    if (event.defaultPrevented) return;
-    if (!isNewSessionShortcut(event, sessionNumberOs)) return;
-    if (hasSessionNumberShortcutOwner(document)) return;
-    event.preventDefault();
-    if (!event.repeat) onCreateNewSession();
-  });
+  useNewSessionShortcut(onCreateNewSession);
 
   const handleSessionNumberKeyDown = useEffectEvent((event: KeyboardEvent) => {
     if (event.defaultPrevented) return;
@@ -243,12 +256,6 @@ export function useShellShortcuts(input: UseShellShortcutsInput) {
   }, []);
 
   useEffect(() => {
-    const handler = (event: KeyboardEvent) => handleNewSessionKeyDown(event);
-    window.addEventListener("keydown", handler, true);
-    return () => window.removeEventListener("keydown", handler, true);
-  }, []);
-
-  useEffect(() => {
     const keyDown = (event: KeyboardEvent) => handleSessionNumberKeyDown(event);
     const keyUp = (event: KeyboardEvent) => handleSessionNumberKeyUp(event);
     const mouseMove = (event: MouseEvent) => handleSessionNumberMouseMove(event);
@@ -295,6 +302,10 @@ export function useShellShortcuts(input: UseShellShortcutsInput) {
       observer.disconnect();
     };
   }, [sessionNumberHintReveal]);
+  const visibleTargets = sessionNumberHintsVisible ? sessionNumberTargets : NO_SESSION_NUMBER_TARGETS;
+  const sessionNumberShortcuts = useMemo(() => ({
+    modifierHeld: sessionNumberModifierHeld, os: sessionNumberOs, targets: visibleTargets,
+  }), [sessionNumberModifierHeld, sessionNumberOs, visibleTargets]);
 
   return {
     commandPaletteOpen,
@@ -303,10 +314,6 @@ export function useShellShortcuts(input: UseShellShortcutsInput) {
     setSessionSearchOpen,
     terminalOpen,
     setTerminalOpen,
-    sessionNumberShortcuts: {
-      modifierHeld: sessionNumberModifierHeld,
-      os: sessionNumberOs,
-      targets: sessionNumberHintsVisible ? sessionNumberTargets : NO_SESSION_NUMBER_TARGETS,
-    },
+    sessionNumberShortcuts,
   };
 }

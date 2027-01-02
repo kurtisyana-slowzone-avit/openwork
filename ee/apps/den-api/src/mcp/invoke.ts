@@ -55,7 +55,11 @@ function buildPath(template: string, values: Record<string, unknown>) {
     if (value === null || value === undefined) {
       throw new Error(`Missing path parameter: ${key}`)
     }
-    return encodeURIComponent(String(value))
+    const segment = String(value)
+    if (!segment || segment === "." || segment === ".." || segment.includes("/") || segment.includes("\\")) {
+      throw new Error(`Invalid path parameter: ${key}`)
+    }
+    return encodeURIComponent(segment)
   })
 }
 
@@ -65,9 +69,14 @@ function buildInternalRequest(input: {
   principal: McpPrincipal
   nativeConnectionId?: string
   runAgentId?: string | null
+  conversationId?: string
 }) {
   const path = buildPath(input.operation.path, input.toolInput.path ?? {})
-  const url = new URL(path, "http://den-api.local")
+  const origin = "http://den-api.local"
+  const url = new URL(path, origin)
+  if (url.origin !== origin || url.pathname !== path) {
+    throw new Error("Invalid internal operation path")
+  }
 
   for (const [key, value] of Object.entries(input.toolInput.query ?? {})) {
     const encoded = encodeQueryValue(value)
@@ -81,7 +90,9 @@ function buildInternalRequest(input: {
     "x-den-internal-mcp-principal": createInternalMcpPrincipalHeader({
       userId: input.principal.userId,
       organizationId: input.principal.organizationId,
-      credentialId: mcpPrincipalCredentialId(input.principal),
+      credentialId: input.conversationId && path === "/v1/drive/access"
+        ? `agent_conversation:${input.conversationId}`
+        : mcpPrincipalCredentialId(input.principal),
       agentId: input.runAgentId,
     }),
   })
@@ -122,7 +133,7 @@ export async function invokeMcpOperation(input: {
   toolInput: ToolInput
   includePayload?: boolean
 }): Promise<McpOperationResult> {
-  const { refusal, agentId: runAgentId } = await personalAgentOperationGate({
+  const { refusal, agentId: runAgentId, conversationId } = await personalAgentOperationGate({
     scopes: input.principal.scopes,
     organizationId: input.principal.organizationId,
     userId: input.principal.userId,
@@ -141,7 +152,7 @@ export async function invokeMcpOperation(input: {
 
   let request: Request
   try {
-    request = buildInternalRequest({ ...input, runAgentId })
+    request = buildInternalRequest({ ...input, runAgentId, conversationId })
   } catch (error) {
     return {
       isError: true,

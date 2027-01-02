@@ -1,3 +1,5 @@
+import type { GatewayModelError } from "@openwork/types/den/gateway-model-errors";
+
 /** Model selection, in OpenWork's server casing (`providerId`/`modelId`). */
 export interface HeadlessThreadModel {
   providerId: string;
@@ -36,6 +38,13 @@ export interface HeadlessThreadMessagePart {
   ignored?: boolean;
 }
 
+/** The display metadata of an attachment; its contents stay in the native session. */
+export interface HeadlessThreadFile {
+  name: string;
+  path?: string;
+  mime: string;
+}
+
 export interface HeadlessThreadMessage {
   id: string;
   role: string;
@@ -45,12 +54,16 @@ export interface HeadlessThreadMessage {
   error: HeadlessThreadMessageError | null;
   usage: HeadlessThreadUsage | null;
   parts: HeadlessThreadMessagePart[];
+  files?: HeadlessThreadFile[];
 }
 
 export interface HeadlessThreadMessageError {
   name: string;
   message: string;
   retryable: boolean | null;
+  statusCode?: number;
+  source?: "openwork_gateway";
+  code?: GatewayModelError;
 }
 
 export interface HeadlessThreadUsage {
@@ -168,6 +181,7 @@ export interface HeadlessTranscriptMessage {
   reasoning: string;
   toolCalls: HeadlessTranscriptToolCall[];
   parts: HeadlessTranscriptPart[];
+  files?: HeadlessThreadFile[];
 }
 
 export interface HeadlessThreadTranscript {
@@ -214,6 +228,10 @@ export type HeadlessThreadAnswer =
   | { kind: "dismiss"; requestId: string };
 
 export interface HeadlessThreadClient extends AgentSessionClient {
+  listRootThreads(input?: { signal?: AbortSignal; cursor?: string }): Promise<{
+    chats: Array<{ sessionId: string; title: string }>;
+    nextCursor: string | null;
+  }>;
   getThreadWaitingFor(threadId: string, input?: { signal?: AbortSignal }): Promise<HeadlessThreadWaitingFor>;
   getThreadPending(threadId: string, input?: { signal?: AbortSignal }): Promise<HeadlessThreadPending | null>;
   getThreadPendingItems(threadId: string, input?: { signal?: AbortSignal }): Promise<HeadlessThreadPending[]>;

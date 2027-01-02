@@ -3,17 +3,16 @@ import { useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { getReactQueryClient } from "../../../infra/query-client";
 import { Button } from "@/components/ui/button";
+import { PublicPart } from "@/react-app/kernel/modules/public-part";
 import { TextInput } from "../../../design-system/text-input";
 import type { ProviderOAuthStartResult } from "./store";
 
 type Result = { connected: boolean; pending?: boolean };
 
 export function NativeOAuthPanel(props: {
-  name: string;
   session: ProviderOAuthStartResult;
   check: (code?: string) => Promise<Result>;
   openBrowser: () => Promise<void>;
-  onBack: () => void;
   onConnected: () => void;
 }) {
   const { authorization, paste } = props.session;
@@ -66,14 +65,12 @@ export function NativeOAuthPanel(props: {
     }
   };
 
-  return <div ref={panel} className="space-y-4 rounded-xl border border-gray-6/40 bg-gray-2/50 p-5">
-    <div className="flex items-center justify-between gap-3">
-      <div className="text-sm font-medium">{props.name}</div>
-      <Button variant="outline" onClick={props.onBack}>Back</Button>
-    </div>
-    <div className="text-sm">{authorization.instructions}</div>
-    {errorMessage && <p role="alert" className="text-sm text-red-11">{errorMessage}</p>}
-    {polling && !status.isError && <p role="status" className="text-xs text-muted-foreground">Waiting for sign-in…</p>}
+  return <div ref={panel} className="space-y-4">
+    <PublicPart path="connections.signIn.browser" value={{ phase: errorMessage ? "error" : polling ? "waiting" : "instructions" }}>
+      <div className="text-sm">{authorization.instructions}</div>
+      {errorMessage && <p role="alert" className="text-sm text-red-11">{errorMessage}</p>}
+      {polling && !status.isError && <p role="status" className="text-xs text-muted-foreground">Waiting for sign-in…</p>}
+    </PublicPart>
     {(authorization.method === "code" || paste) && <form onSubmit={event => { event.preventDefault(); void submit(); }} className="space-y-3">
       <TextInput label={paste ? "Redirect URL" : "Authorization code"}
         hint={paste ? "If the browser cannot return to OpenWork, paste the full address after signing in." : undefined}

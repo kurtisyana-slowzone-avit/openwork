@@ -1,0 +1,156 @@
+---
+title: "Add a dashboard to the sidebar"
+sidebarTitle: "UI only"
+description: "Build a React page with a native sidebar link, then try a smaller change to the composer."
+---
+
+This UI-only extension adds **Dashboard** to the sidebar. Selecting it opens a page inside OpenWork. It needs no server or model calls.
+
+<Warning>
+  **Alpha.** A React extension runs inside the OpenWork page. Only load source and dependencies you trust, even when the manifest requests no permissions.
+</Warning>
+
+## Create the extension
+
+From the [checkout root](/extensions/overview#set-up-the-examples), create the following files.
+
+```text
+my-dashboard/
+├── deployment.json
+└── dashboard/
+    ├── openwork.json
+    └── client.tsx
+```
+
+### 1. Point to the client
+
+Save this as `my-dashboard/dashboard/openwork.json`.
+
+```json
+{
+  "name": "Dashboard",
+  "client": "client.tsx"
+}
+```
+
+### 2. Add the link and page
+
+Save this as `my-dashboard/dashboard/client.tsx`. The link and page use the same local route, `@dashboard`. OpenWork scopes it to this extension and app.
+
+```tsx
+import type { ClientExports } from "@openwork/ui/modules"
+
+function Dashboard() {
+  return (
+    <main style={{ padding: 24 }}>
+      <h1>Company dashboard</h1>
+      <p>Welcome to the team.</p>
+    </main>
+  )
+}
+
+export const sidebar = {
+  top: { label: "Dashboard", href: "@dashboard" }
+} satisfies ClientExports["sidebar"]
+
+export const content = {
+  "@dashboard": { label: "Dashboard", render: Dashboard }
+} satisfies ClientExports["content"]
+```
+
+You can also import an existing React component from another file and use it as `render`. The rest of the app keeps its native layout.
+
+### 3. Choose the app
+
+Save this as `my-dashboard/deployment.json`. Each entry in `modules` is a directory relative to the deployment file. Here only **Office** loads the dashboard.
+
+```json
+{
+  "organizationId": "local",
+  "apps": [
+    { "id": "office", "name": "Office", "version": "1.0.0", "modules": ["dashboard"] }
+  ]
+}
+```
+
+## Preview the dashboard
+
+Review the build offline. Expect one client and no services.
+
+```sh
+node packages/cli/bin/openwork.mjs dev ./my-dashboard --account current --once --json
+```
+
+With [connected preview access](/extensions/overview#run-a-connected-preview), launch it and approve the reviewed digest.
+
+```sh
+node packages/cli/bin/openwork.mjs dev ./my-dashboard --account current
+```
+
+Open the printed local URL, select **Dashboard** and look for **Company dashboard**. Edit the greeting and approve the next build to see the change. Stop with Ctrl+C.
+
+## Keep work independent of the open page
+
+Use a page component for work that should end when the page closes. For a user-started operation that should continue when the person returns to chat, an installed extension can take a **hold**. The hold belongs to this installation in the current signed-in workspace, not to the initiating component.
+
+```tsx
+import type { PageProps } from "@openwork/ui/modules"
+
+async function runJob({ hold }: PageProps, run: (signal: AbortSignal) => Promise<void>) {
+  if (!hold) throw new Error("This host does not support background work.")
+  const job = hold()
+  try {
+    await run(job.signal)
+  } finally {
+    job.release()
+  }
+}
+```
+
+Call this from a user action, not during render. Pass `signal` to cancellable work and use it to close sockets, stop tracks and clean up timers. Keep a Stop action available that calls `release()`; repeated releases are safe. The last release ends background access polling. Losing the installation or the signed-in workspace aborts its holds. A hold does not grant extra permissions, keep a suspended browser running, or survive quitting the app. Continue checking resource-specific access on the server.
+
+For controls that should outlive a particular page, contribute a component to `app.session`. This slot stays mounted across page changes in the same extension visit. It can observe the same extension state as a page. Mounting a control does not automatically start work or take a hold.
+
+```tsx
+import type { ClientExports } from "@openwork/ui/modules"
+import { JobControls } from "./job-controls"
+
+export const app = {
+  session: { after: [{ id: "job-controls", render: JobControls }] },
+} satisfies ClientExports["app"]
+```
+
+Return `null` from `JobControls` while idle. Use `reportRecording` only to report real recording state, not to keep unrelated work active. Existing recording reports also keep permission checks fresh.
+
+## Clean up when a version is replaced
+
+An open client [updates an extension in place](/extensions/install#upgrade-or-withdraw). React unmounts the earlier version's components first, so effect cleanups run as usual. For anything you started outside React, such as a timer, socket or shared store, export `dispose` from the client entry.
+
+```tsx
+import { connect } from "./live-updates"
+
+const updates = connect()
+
+export const dispose = () => updates.close()
+```
+
+OpenWork calls `dispose` once, after the version is replaced or withdrawn. It is not called when the app closes. Do not start work there that needs the network, because calls from the earlier version have ended. Keep durable state in a [workspace](/extensions/workspaces) or your backend; in-memory state starts fresh in the new version.
+
+## Change just one control
+
+You can change the composer microphone without writing a page. Replace the contents of `client.tsx` with this one export to try it on its own.
+
+```tsx
+export const composer = { microphone: { icon: "waveform" } } as const
+```
+
+After approval the dashboard disappears and the microphone icon changes. The shortcut, recording behavior and selected provider stay in place. Restore the previous file and approve again to undo the change.
+
+Find other public controls and print a typed example with the following commands.
+
+```sh
+pnpm ui:path composer.microphone
+pnpm ui:path settings.providers.row.usage --example after
+```
+
+See [Deployment](/extensions/services) to distribute a reviewed build or [the composition guide](https://github.com/different-ai/openwork/blob/dev/docs/features/openwork-modules/SOURCE.md#own-only-the-change) to make edits independently reversible.

@@ -9,12 +9,13 @@ import {
   formatModelRef,
   parseModelRef,
 } from "../../app/utils";
+import { reservedEffort } from "../../app/lib/model-behavior";
 import { normalizeModelBehaviorValue } from "../../app/lib/model-behavior";
 
 export const storedDefaultModelChangedEvent = "openwork.defaultModelChanged";
 export const workspaceDefaultModelChangedEvent = "openwork.workspaceDefaultModelChanged";
 
-export type WorkspaceModelScope = { profileId: string; runtime: string; workspaceId: string };
+export type WorkspaceModelScope = { profileId: string; runtime: string; workspaceId: string; projectId?: string };
 export type WorkspaceDefaultModel = { model: ModelRef; variant: string | null };
 
 export function workspaceModelScope(input: {
@@ -32,9 +33,13 @@ export function workspaceModelScope(input: {
   } catch { return null; }
 }
 
+export function projectModelScope(scope: WorkspaceModelScope | null, projectId: string | null | undefined): WorkspaceModelScope | null {
+  return scope && projectId ? { ...scope, projectId } : null;
+}
+
 export function workspaceDefaultModelKey(scope: WorkspaceModelScope | null): string | null {
   return scope?.profileId && scope.runtime && scope.workspaceId
-    ? `openwork.workspaceDefaultModel.v1.${JSON.stringify([scope.profileId, scope.runtime, scope.workspaceId])}` : null;
+    ? `openwork.workspaceDefaultModel.v1.${JSON.stringify([scope.profileId, scope.runtime, scope.workspaceId, ...(scope.projectId ? [scope.projectId] : [])])}` : null;
 }
 
 function readWorkspaceDefaultRaw(key: string | null) {
@@ -57,8 +62,24 @@ export function readWorkspaceDefaultModel(scope: WorkspaceModelScope | null): Wo
 }
 
 export function setWorkspaceDefaultModel(scope: WorkspaceModelScope | null, model: ModelRef, variant: string | null = null): boolean {
+  return saveModelChoice(workspaceDefaultModelKey(scope), model, variant);
+}
+
+function lastUsedModelKey(scope: WorkspaceModelScope | null) {
   const key = workspaceDefaultModelKey(scope);
-  if (!key || !model.providerID || !model.modelID || typeof window === "undefined") return false;
+  return key && key + ".lastUsed";
+}
+
+export function rememberLastUsedModel(scope: WorkspaceModelScope | null, model: ModelRef, variant: string | null) {
+  return saveModelChoice(lastUsedModelKey(scope), model, variant);
+}
+
+export function readLastUsedModel(scope: WorkspaceModelScope | null) {
+  return parseWorkspaceDefault(readWorkspaceDefaultRaw(lastUsedModelKey(scope)));
+}
+
+function saveModelChoice(key: string | null, model: ModelRef, variant: string | null) {
+  if (!key || !model.providerID || !model.modelID || reservedEffort(variant?.trim()) || typeof window === "undefined") return false;
   try {
     window.localStorage.setItem(key, JSON.stringify({ model: { providerID: model.providerID, modelID: model.modelID }, variant }));
     window.dispatchEvent(new Event(workspaceDefaultModelChangedEvent));
@@ -76,7 +97,33 @@ function subscribeWorkspaceDefault(listener: () => void) {
 }
 
 export function useWorkspaceDefaultModel(scope: WorkspaceModelScope | null) {
-  const key = workspaceDefaultModelKey(scope);
+  return useSavedModelChoice(workspaceDefaultModelKey(scope));
+}
+
+function deviceDefaultKey(profileId: string | null) {
+  return profileId ? `openwork.deviceDefaultModel.v1.${JSON.stringify(profileId)}` : null;
+}
+
+export function useDeviceDefaultModel(profileId: string | null) {
+  return useSavedModelChoice(deviceDefaultKey(profileId));
+}
+
+export function saveDeviceDefaultModel(profileId: string | null, model: ModelRef | null) {
+  const key = deviceDefaultKey(profileId);
+  if (!key) return false;
+  if (model) return saveModelChoice(key, model, null);
+  try {
+    window.localStorage.removeItem(key);
+    window.dispatchEvent(new Event(workspaceDefaultModelChangedEvent));
+    return true;
+  } catch { return false; }
+}
+
+export function useLastUsedModel(scope: WorkspaceModelScope | null) {
+  return useSavedModelChoice(lastUsedModelKey(scope));
+}
+
+function useSavedModelChoice(key: string | null) {
   const raw = useSyncExternalStore(subscribeWorkspaceDefault, () => readWorkspaceDefaultRaw(key), () => null);
   return useMemo(() => parseWorkspaceDefault(raw), [raw]);
 }

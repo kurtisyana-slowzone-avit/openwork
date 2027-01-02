@@ -1,16 +1,23 @@
 /** @jsxImportSource react */
+import { focusPromptSoon } from "../surface/composer/prompt-focus";
 import { focusPaneComposerSoon } from "./workbench-pane-focus";
 import { isOpencodeConfigErrorMessage } from "@openwork/types/opencode-config-error";
 import { childOrigin, prepareChildReturn } from "@/lib/child-navigation";
 import { newSessionDraftOwnerKey } from "./new-session-destination";
+import { canCloseSideChatPane, closeSideChatPane, hasSideChatDraftContent } from "./close-side-chat-pane";
+import { returnToParentEligibility, returnToParentMenuProps, type ParentSideChatIndex } from "../sidebar/parent-side-chats";
+import { SessionTitleFind, SessionTitleMenu } from "./session-title-menu";
+import { markFeatureUsed } from "@/app/lib/den";
 import { usePendingConversationStore } from "./pending-conversation-store";
 import { PendingConversationView } from "./pending-conversation";
 import type { CSSProperties, ReactNode, Ref } from "react";
 import { APP_ACTION_EVENT, appActionFromEvent } from "@/react-app/kernel/app-actions";
-import { Fragment, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import { AppFrame } from "@/react-app/kernel/modules/app-frame";
+import { PublicPart } from "@/react-app/kernel/modules/public-part";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { usePanelRef } from "react-resizable-panels";
 import { DesktopUpdateButton } from "../../settings/state/desktop-updater-provider";
-import { Archive, ArchiveRestore, ArrowLeft, ChevronDown, Cloud, FileText, Laptop, Globe, Maximize2, MoreHorizontal, PanelRight, TextSearch, X, Zap } from "lucide-react";
+import { Archive, ArchiveRestore, ArrowLeft, ChevronDown, Cloud, FileText, Globe, Columns2, MoreHorizontal, PanelRight, PanelRightClose, TextSearch, Zap } from "lucide-react";
 
 import { resolveExtensionIconSrc } from "@/react-app/design-system/extension-icon-src";
 import { t } from "../../../../i18n";
@@ -18,7 +25,7 @@ import { useCloudSignIn } from "../../cloud/sign-in-return";
 import { type OpenworkServerClient, type OpenworkServerStatus } from "../../../../app/lib/openwork-server";
 import { getDisplaySessionTitle } from "../../../../app/lib/session-title";
 import type { BootPhase } from "../../../../app/lib/startup-boot";
-import { getCachedDesktopHomeDir, resolveDesktopChatFilePath, openDesktopUrl, openDesktopWithApp, openDesktopWorkspaceFile, type WorkspaceInfo } from "../../../../app/lib/desktop";
+import { openDesktopUrl, type WorkspaceInfo } from "../../../../app/lib/desktop";
 import type {
   ComposerAttachment,
   PendingPermission,
@@ -41,18 +48,10 @@ import {
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuSeparator,
-  DropdownMenuShortcut,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import {
-  Dialog,
-  DialogClose,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
+import { Dialog, DialogContent } from "@/components/ui/dialog";
+import { GroupCreationContent } from "../sidebar/project-dialog";
 import { ConfirmModal } from "../../../design-system/modals/confirm-modal";
 import { useDenAuth } from "../../cloud/den-auth-provider";
 import { panelSessionForChatItem, panelSessionForWorkbench } from "./workbench-panel-session";
@@ -60,15 +59,21 @@ import { WorkbenchPanelGroup, PRIMARY_PANEL_ID, sideChatPanelId } from "./workbe
 import ProviderAuthModal, { type ProviderAuthModalProps } from "../../connections/provider-auth/provider-auth-modal";
 import { RenameSessionModal } from "../modals/rename-session-modal";
 import { AppSidebar } from "../sidebar/app-sidebar";
-import { WorkbenchPaneStatus } from "./workbench-pane-status";
-import { MainSidebarControls } from "../sidebar/sidebar-chrome";
+import type { ChatHistoryPreview } from "../../../shell/desktop-chat-preview";
+import type { ChatHistoryStatus } from "../sidebar/session-feed";
+import { projectArchive, projectForChat, projectGroup, projectHistory, projectLabel, type ChatProjects } from "../sidebar/chat-projects";
+import { WorkbenchPaneHeader } from "./workbench-pane-header";
+import { SessionHeaderOrigin } from "./session-header-origin";
+import { ComputerHeaderProvider, SessionHeaderComputerSlot } from "../surface/composer/session-computer-header";
+import { MainSidebarControls } from "../../../shell/sidebar-chrome";
 import { MobileChatActions, MobileChatNavigation } from "./mobile-chat-navigation";
 import { useSessionManagementStore } from "../sidebar/session-management-store";
 import { ActionMenuItems } from "@/components/ui/action-menu-items";
 import type { MenuAction } from "@/components/ui/action-menu-model";
 import { COMPACT_MENU_CONTENT_CLASS } from "../sidebar/compact-menu-style";
-import { captureSessionActionTarget, type SessionActionTarget } from "../sidebar/session-menu-actions";
+import { buildSessionMenuActions, captureSessionActionTarget, chatGroupMenu, type SessionActionTarget } from "../sidebar/session-menu-actions";
 import type { SessionArchiveToggle } from "../sidebar/use-session-archive";
+import { useLatestHandlers } from "@/react-app/infra/latest-functions";
 import { SessionSurface, type SessionSurfaceProps } from "../surface/session-surface";
 import { useSessionFindStore } from "../surface/find-store";
 import {
@@ -80,7 +85,7 @@ import {
   ResizablePanel,
   ResizablePanelGroup,
 } from "@/components/ui/resizable";
-import { SessionEmptyHero } from "./session-empty-hero";
+import { SessionEmptyHero, type SessionEmptyHeroProps } from "./session-empty-hero";
 import type { NewTaskComposerContext, NewTaskComposerHandoff } from "./new-task-composer";
 import type { SessionCloudMcpMaintenanceState } from "../../connections/use-session-mcp-maintenance";
 import { OwDotTicker } from "../../../shell/dot-ticker";
@@ -96,12 +101,16 @@ import {
 
 import { isElectronRuntime, isMacPlatform } from "../../../../app/utils";
 import { isCollectibleArtifactTarget, isLocalhostBrowserTarget, isOpenableFileTarget, type OpenTarget } from "../artifacts/open-target";
-import { fileOriginForRuntime, nativeFileAction, planFileOpen, resolveCollectibleOpenTarget, unavailableFileMessage } from "../artifacts/resolve-open-target";
-import { OpenTargetProvider, type OpenTargetOptions } from "@/lib/target-provider";
+import type { ArtifactFileService } from "../artifacts/artifact-file-service";
+import { openSessionFile } from "../artifacts/open-session-file";
+import { fileOriginForRuntime } from "../artifacts/resolve-open-target";
+import { OpenTargetProvider, useOfficeVisualReview, type OpenTargetOptions } from "@/lib/target-provider";
+import { createFileActionController, fileActionDesktopOs, fileActionRuntimeKey } from "../artifacts/file-actions/run-file-action";
 import { SidePanel } from "../panel/side-panel";
 import { getSidePanelSessionKey } from "../panel/side-panel-session";
 import { PanelSessionProvider } from "@/react-app/kernel/panel-session-context";
 import { useSessionExtensions } from "@/react-app/kernel/session-extensions";
+
 import { isFilesRailActive, openFileTabId, type EmptyPanelView } from "../panel/files-rail";
 import { useCreateTab, useOpenBrowserRailPane } from "../panel/use-side-panel-tabs";
 import { useBrowserPresentationController } from "../panel/use-browser-presentation";
@@ -111,10 +120,11 @@ import { BrowserPresentationSurfaces, BrowserRailButton } from "../panel/browser
 import { DebugRailProvider, DebugRailSlot } from "../panel/debug-rail-slot";
 import { SessionDebugPanel } from "../surface/debug-panel";
 import { FloatingSlotProvider, SessionFloatingLayer } from "../panel/floating-slot";
-import { useDesktopFeature } from "../status/use-desktop-feature";
+import { useCloudChatAccess } from "../status/use-desktop-feature";
+import { useRemoteHelperScope } from "../remote-threads/use-remote-helper-scope";
 import { SelectionSideChat } from "../links/selection-side-chat";
-import { SideQuestionPanel } from "../links/side-question-panel";
-import { showSideChatTab } from "../links/side-question-store";
+import { appendQuoteToDraft } from "../links/selection-quote";
+import { getComposerDraft, useComposerStateStore } from "../surface/composer-state-store";
 import { RetainedArtifactSurface } from "../../dashboard/retained-artifact-surface";
 import { CloudComputerControl } from "../computer/cloud-computer-control";
 import { ComputerControl } from "../computer/computer-control";
@@ -124,16 +134,8 @@ import { useActivePanelTab, usePanelTabStore, useSessionPanelState } from "../pa
 import { useWorkspaceShellLayout } from "../../../shell/workspace-shell-layout";
 import { useControlAction, type OpenworkControlAction } from "../../../shell/control/control-provider";
 import { cn } from "@/lib/utils";
-import {
-  canNavigateSelectedConversationHistory,
-  createConversationTabHistory,
-  navigateConversationTabHistory,
-  syncConversationTabHistory,
-  type ConversationTabHistory,
-  type ConversationHistoryDirection,
-} from "./conversation-tab-history";
 import { useRouteWorkbench, useWorkbenchStore, workbenchSideChatsOf, type WorkbenchSessionTab } from "./workbench-store";
-import { isSameWorkbenchSession } from "./workbench-store";
+import { isSameWorkbenchSession, workbenchSessionKey } from "./workbench-store";
 import { ReactSessionRuntime } from "../sync/runtime-sync";
 import type { SessionWaitingKind } from "../status/session-activity-store";
 import { useSessionInteractions } from "../sync/use-session-interactions";
@@ -142,6 +144,7 @@ import { createClientV2, isOpencodeV2BaseUrl } from "@/app/lib/opencode-v2-adapt
 import {
   availableNarrowPane,
   NarrowPaneSwitcher,
+  SessionFrame,
   shouldShowNarrowPaneSwitcher,
   type NarrowPaneOption,
   type NarrowSessionPane,
@@ -156,14 +159,6 @@ const EMPTY_TRANSCRIPT_TARGETS: OpenTarget[] = [];
 const EMPTY_SESSION_REFERENCE_INVENTORIES: readonly SessionReferenceInventory[] = [];
 
 export type OpenSessionTab = WorkbenchSessionTab;
-
-type PendingConversationHistoryNavigation = {
-  history: ConversationTabHistory;
-  fromWorkspaceId: string;
-  fromSessionId: string | null;
-  targetSessionId: string;
-  targetSplitSessionId: string | null;
-};
 
 type StatusBarOverrides = {
   showSettingsButton: boolean;
@@ -182,23 +177,31 @@ export type SessionPageHistoryControls = {
 };
 
 export type SessionPageSidebarProps = {
+  projects?: ChatProjects;
+  onNewChat?: () => void;
+  onConnectFolder?: () => void;
   workspaceSessionGroups: WorkspaceSessionGroup[];
+  desktopRuns: ReadonlyMap<string, ReadonlySet<string>>;
   selectedWorkspaceId: string;
   selectedSessionId: string | null;
   developerMode: boolean;
   sessionStatusById: Record<string, string>;
+  sideChatErrorParentIds?: ReadonlySet<string>;
   sessionAttentionLabelById?: Record<string, string>;
   sessionAttentionSourceById?: Record<string, "child" | "descendant">;
   sessionAttentionKindById?: Record<string, SessionWaitingKind>;
   connectingWorkspaceId: string | null;
   workspaceConnectionStateById: Record<string, WorkspaceConnectionState>;
   newTaskDisabled: boolean;
+  chatHistoryStatus?: ChatHistoryStatus;
+  chatHistoryPreview?: readonly ChatHistoryPreview[];
+  onRetryChatHistory?: () => void;
   sidebarHydratedFromCache: boolean;
   startupPhase: BootPhase;
   onSelectWorkspace: (workspaceId: string) => Promise<boolean> | boolean | void;
   onOpenSession: (workspaceId: string, sessionId: string) => void;
   onPrefetchSession?: (workspaceId: string, sessionId: string) => void | (() => void);
-  onCreateTaskInWorkspace: (workspaceId: string, groupId?: string) => void;
+  onCreateTaskInWorkspace: (workspaceId: string, groupId?: string, sectionId?: string) => void;
   onCreateSplitTaskInWorkspace: (workspaceId: string) => void;
   onCreateTaskWithPrompt?: (
     workspaceId: string,
@@ -208,11 +211,13 @@ export type SessionPageSidebarProps = {
   ) => Promise<void>;
   onOpenRenameWorkspace: (workspaceId: string) => void;
   onRevealWorkspace: (workspaceId: string) => void;
+  onOpenProjectSettings?: (workspaceId: string, groupId?: string) => void;
   onRetryWorkspace: (workspaceId: string) => Promise<unknown> | void;
   onForgetWorkspace: (workspaceId: string) => void;
   onOpenCreateWorkspace: () => void;
   automationsActive?: boolean;
   automationsNeedAttention?: boolean;
+  automationNotice?: string;
   onOpenAutomations?: () => void;
   dashboardActive?: boolean;
   dashboardLabel?: string;
@@ -223,7 +228,7 @@ export type SessionPageSidebarProps = {
 
 export type SessionPageSurfaceProps = Omit<
   SessionSurfaceProps,
-  "client" | "workspaceId" | "sessionId" | "opencodeBaseUrl" | "openworkToken" | "isControlTarget"
+  "client" | "workspaceId" | "sessionId" | "opencodeBaseUrl" | "openworkToken" | "isControlTarget" | "onMarkdownDelivery"
 >;
 
 export type SessionPagePaneRuntime = {
@@ -236,7 +241,7 @@ export type SessionPagePaneRuntime = {
   runtimeWorkspaceId: string;
   opencodeBaseUrl: string;
   openworkToken: string;
-  client: OpenworkServerClient;
+  client: OpenworkServerClient | null;
   environmentClient?: OpenworkServerClient | null;
   surface: SessionPageSurfaceProps;
 } | {
@@ -251,12 +256,16 @@ export type SessionPageProps = {
   ref?: Ref<HTMLDivElement>;
   currentSessionArchive?: SessionArchiveToggle;
   currentSessionMenuActions?: readonly MenuAction[];
+  parentSideChatIndex?: ParentSideChatIndex;
+  sideChatStatusById?: Record<string, string>;
+  sideChatCreateDisabledReason?: string;
+  onPromoteSideChat?: (workspaceId: string, sessionId: string, options?: { showUndo?: boolean }) => void;
+  onReturnSideChatToParent?: (workspaceId: string, sessionId: string) => void;
   sessionReferenceInventories?: readonly SessionReferenceInventory[];
   createWorkspaceSessionMetadataCallbacks?: (runtime: SessionMetadataRuntime) => SessionMetadataCallbacks;
   isSessionReferenceCurrent?: (reference: SessionReferenceIdentity) => boolean;
   sessionNumberShortcuts: SessionNumberShortcutsState;
   selectedSessionId: string | null;
-  historySessionId?: string | null;
   selectedWorkspaceId: string;
   selectedWorkspaceDisplay: {
     id?: string;
@@ -273,6 +282,8 @@ export type SessionPageProps = {
   clientConnected: boolean;
   openworkServerStatus: OpenworkServerStatus;
   openworkServerClient: OpenworkServerClient | null;
+  serverlessWorkspace?: boolean;
+  fileService?: ArtifactFileService | null;
   environmentClient?: OpenworkServerClient | null;
   openworkServerToken?: string | null;
   developerMode: boolean;
@@ -286,6 +297,8 @@ export type SessionPageProps = {
   onSendFeedback: () => void;
   onOpenSettings: () => void;
   onOpenExtensions: () => void;
+  onLibraryStart?: (kind: "connection" | "skill") => void;
+  connectedAppSuggestions?: SessionEmptyHeroProps["connectedAppSuggestions"];
   sidebar: SessionPageSidebarProps;
   runtimeSessionStatusById: Record<string, string>;
   surface?: SessionPageSurfaceProps | null;
@@ -311,7 +324,9 @@ export type SessionPageProps = {
   onOpenProviderAuth?: () => void;
   onChatFirstTask?: (prompt: string, attachments?: ComposerAttachment[], handoff?: NewTaskComposerHandoff) => Promise<void>;
   chatFirstBusy?: boolean;
+  startupComposerRef?: Ref<HTMLDivElement>;
   newTaskComposer?: NewTaskComposerContext | null;
+  onOpenCloudChat?: NonNullable<NewTaskComposerContext["onOpenCloudChat"]>;
   onRenameSession?: (sessionId: string, title: string, workspaceId: string) => Promise<void> | void;
   onDeleteSession?: (sessionId: string, workspaceId: string) => Promise<void> | void;
   onArchiveSession?: (sessionId: string, archived: boolean, workspaceId: string) => Promise<void> | void;
@@ -348,42 +363,6 @@ function workspaceTitleForId(groups: WorkspaceSessionGroup[], workspaceId: strin
     || workspaceId;
 }
 
-function WorkbenchPaneHeader(props: {
-  pane: "primary" | "secondary";
-  session: OpenSessionTab;
-  workspaceTitle: string;
-  showWorkspace: boolean;
-  focused: boolean;
-  onFocus: () => void;
-  onClose: () => void;
-  onExpand?: () => void;
-  status?: string;
-  attentionLabel?: string;
-}) {
-  const title = props.session.title?.trim() || t("session.default_title");
-  return (
-    <div
-      className={cn("flex h-10 shrink-0 items-center gap-1 border-b border-border px-3", props.focused && "bg-muted/40")}
-      data-workbench-pane-header={props.pane}
-      data-workbench-pane-workspace-name={props.workspaceTitle}
-    >
-      <button type="button" className="flex min-w-0 flex-1 items-center gap-2 text-left text-xs" onClick={props.onFocus}>
-        {props.pane === "secondary" ? <WorkbenchPaneStatus status={props.status} attentionLabel={props.attentionLabel} /> : null}
-        <span className="truncate" title={title}>{title}</span>
-        {props.showWorkspace ? <span className="truncate text-muted-foreground">{props.workspaceTitle}</span> : null}
-      </button>
-      {props.pane === "secondary" ? <>
-        <Button variant="ghost" size="icon-xs" disabled={!props.onExpand} aria-label={t("session_management.expand_side_chat")} title={t("session_management.expand_side_chat")} onClick={props.onExpand}>
-          <Maximize2 />
-        </Button>
-        <Button variant="ghost" size="icon-xs" aria-label={t("session_management.close_split_view")} title={t("session_management.close_split_view")} onClick={props.onClose}>
-          <X />
-        </Button>
-      </> : null}
-    </div>
-  );
-}
-
 function SplitSessionSurface({ metadataCallbacks, ...props }: SessionSurfaceProps & { metadataCallbacks?: SessionMetadataCallbacks }) {
   const client = useMemo(() => isOpencodeV2BaseUrl(props.opencodeBaseUrl)
     ? createClientV2(props.opencodeBaseUrl, props.workspaceRoot, { token: props.openworkToken })
@@ -400,6 +379,7 @@ function SplitSessionSurface({ metadataCallbacks, ...props }: SessionSurfaceProp
 }
 
 function UnavailableWorkbenchPane(props: {
+  layoutActive: boolean;
   workspaceTitle: string;
   message: string;
   onRetry: () => void;
@@ -412,13 +392,19 @@ function UnavailableWorkbenchPane(props: {
       role="status"
     >
       <div className="flex max-w-sm flex-col gap-3 text-center">
-        <div>
-          <h2 className="text-sm font-medium text-foreground">{props.workspaceTitle} is unavailable</h2>
-          <p className="mt-1 text-xs leading-5 text-muted-foreground">{props.message}</p>
-        </div>
+        <PublicPart path="session.pane.unavailable" active={props.layoutActive} value={{}}>
+          <div>
+            <h2 className="text-sm font-medium text-foreground">{props.workspaceTitle} is unavailable</h2>
+            <p className="mt-1 text-xs leading-5 text-muted-foreground">{props.message}</p>
+          </div>
+        </PublicPart>
         <div className="flex justify-center gap-2">
-          <Button variant="outline" size="sm" onClick={props.onRetry}>Retry connection</Button>
-          <Button variant="ghost" size="sm" onClick={props.onClose}>Close pane</Button>
+          <PublicPart path="session.pane.unavailable.retry" active={props.layoutActive} value={{ label: "Retry connection" }}>
+            {({ label }) => <Button variant="outline" size="sm" onClick={props.onRetry}>{label}</Button>}
+          </PublicPart>
+          <PublicPart path="session.pane.unavailable.close" active={props.layoutActive} value={{ label: "Close pane" }}>
+            {({ label }) => <Button variant="ghost" size="sm" onClick={props.onClose}>{label}</Button>}
+          </PublicPart>
         </div>
       </div>
     </div>
@@ -467,13 +453,21 @@ function controlStringArg(args: unknown, key: string) {
   return typeof value === "string" ? value.trim() : "";
 }
 
-export function SessionPage(props: SessionPageProps) {
+export function SessionPage(pageProps: SessionPageProps) {
+  const sidebar = useLatestHandlers(pageProps.sidebar);
+  const props = { ...pageProps, sidebar };
   const extensions = useSessionExtensions();
   const hiddenSidebarSessionIds = extensions.hiddenSidebarSessionIds;
-  const sidebarSessionGroups = useMemo(() => hiddenSidebarSessionIds.size === 0
+  const desktopRuns = props.sidebar.desktopRuns;
+  const scheduled = props.sidebar.projects?.recent?.scheduled;
+  const classicHiddenRuns = scheduled === undefined ? desktopRuns : undefined;
+  const sidebarSessionGroups = useMemo(() => hiddenSidebarSessionIds.size === 0 && !classicHiddenRuns?.size
     ? props.sidebar.workspaceSessionGroups
-    : props.sidebar.workspaceSessionGroups.map((group) => ({ ...group, sessions: group.sessions.filter((session) => !hiddenSidebarSessionIds.has(session.id)) })),
-  [hiddenSidebarSessionIds, props.sidebar.workspaceSessionGroups]);
+    : props.sidebar.workspaceSessionGroups.map((group) => {
+      const runs = classicHiddenRuns?.get(group.workspace.id);
+      return { ...group, sessions: group.sessions.filter((session) => !hiddenSidebarSessionIds.has(session.id) && !runs?.has(session.id)) };
+    }),
+  [classicHiddenRuns, hiddenSidebarSessionIds, props.sidebar.workspaceSessionGroups]);
   const archivedInWorkspace = (workspaceId: string, sessionId: string | null) => {
     const session = props.sidebar.workspaceSessionGroups.find(group => group.workspace.id === workspaceId)
       ?.sessions.find(session => session.id === sessionId);
@@ -485,10 +479,30 @@ export function SessionPage(props: SessionPageProps) {
   const bootOverlayVisible = useBootOverlayVisible();
   const sidebarOpen = useUiStateStore((state) => state.sidebarOpen);
   const setSidebarOpen = useUiStateStore((state) => state.setSidebarOpen);
-  const workspaceName =
+  const projects = props.sidebar.projects;
+  const projectState = useSessionManagementStore(state => projects?.active ? state.groupsByWorkspace[props.selectedWorkspaceId] : undefined);
+  const parents = props.parentSideChatIndex?.byWorkspace.get(props.selectedWorkspaceId)?.parentById;
+  const groupId = props.selectedSessionId ? projectGroup(projectState, parents, props.selectedSessionId) : props.newTaskComposer?.destination?.groupId;
+  const isChatHome = props.selectedWorkspaceId === projects?.homeId;
+  const folderName =
     props.selectedWorkspaceDisplay.displayName?.trim() ||
     props.selectedWorkspaceDisplay.name?.trim() ||
     t("session.workspace_fallback");
+  const workspaceName = projects?.active ? projectLabel(props.selectedWorkspaceId, projects.homeId, folderName, projectState, groupId)
+    || t(groupId ? "projects.unavailable" : "projects.none") : folderName;
+  const projectWorkspace = projects?.active ? sidebarSessionGroups.find(item => item.workspace.id === props.selectedWorkspaceId) : undefined;
+  const inProject = projectWorkspace && projectForChat(projectWorkspace.workspace, projects?.homeId, groupId);
+  const projectPage = useMemo(() => {
+    if (!inProject || !projectWorkspace || props.selectedSessionId) return;
+    return {
+      name: workspaceName,
+      folder: isChatHome ? undefined : projectWorkspace.workspace.path,
+      chats: projectHistory(projectWorkspace.sessions, parents, projectState, groupId),
+      archived: projectArchive(projectWorkspace.sessions, projectState, groupId),
+      open: (id: string) => props.sidebar.onOpenSession(props.selectedWorkspaceId, id),
+      openSettings: props.sidebar.onOpenProjectSettings && (() => props.sidebar.onOpenProjectSettings?.(props.selectedWorkspaceId, groupId)),
+    };
+  }, [inProject, props.selectedSessionId, props.selectedWorkspaceId, props.sidebar.onOpenSession, props.sidebar.onOpenProjectSettings, projectWorkspace, isChatHome, groupId, projectState, parents, workspaceName]);
   const workbenchInput = useMemo(() => {
     const workspaceGroup = props.sidebar.workspaceSessionGroups.find(
       (group) => group.workspace.id === props.selectedWorkspaceId,
@@ -587,6 +601,10 @@ export function SessionPage(props: SessionPageProps) {
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [sessionActionTarget, setSessionActionTarget] = useState<SessionActionTarget | null>(null);
   const pendingConversations = usePendingConversationStore((state) => state.conversations);
+  const ownedSideChatKeys = props.parentSideChatIndex?.keys;
+  const parentSideChatsEnabled = props.parentSideChatIndex !== undefined;
+  const groupsByWorkspace = useSessionManagementStore(state => parentSideChatsEnabled ? state.groupsByWorkspace : undefined);
+  const pinnedSessionIds = useSessionManagementStore(state => parentSideChatsEnabled ? state.pinnedIds : undefined);
   const [narrowPane, setNarrowPane] = useState<NarrowSessionPane>("chat");
   const narrowPaneNavigationRef = useRef<HTMLElement>(null);
   const artifactSurfaceVisible = Boolean(props.retainedArtifactSlot?.active)
@@ -599,14 +617,10 @@ export function SessionPage(props: SessionPageProps) {
   const focusWorkbenchPane = useWorkbenchStore((state) => state.focusPane);
   const focusSideChat = useWorkbenchStore((state) => state.focusSideChat);
   const removeSideChat = useWorkbenchStore((state) => state.removeSideChat);
-  const historySessionId = props.historySessionId ?? props.selectedSessionId;
-  const [conversationHistory, setConversationHistory] = useState(() => (
-    createConversationTabHistory(props.selectedWorkspaceId, historySessionId)
-  ));
-  const [pendingConversationHistoryNavigation, setPendingConversationHistoryNavigation] = useState<PendingConversationHistoryNavigation | null>(null);
   const [createGroupOpen, setCreateGroupOpen] = useState(false);
   const [createGroupLabel, setCreateGroupLabel] = useState("");
   const [createGroupWorkspaceId, setCreateGroupWorkspaceId] = useState<string | null>(null);
+  const groupKind = projects?.active ? createGroupWorkspaceId === projects.homeId ? "project" : "folder" : "group";
   const browserPanelRef = usePanelRef();
 
   const selectNarrowPane = useCallback((pane: NarrowSessionPane) => {
@@ -631,13 +645,15 @@ export function SessionPage(props: SessionPageProps) {
   }, [focusedWorkbenchPane, isMobile, splitSession]);
 
   const splitPaneKey = splitSession ? `${splitSession.workspaceId}:${splitSession.sessionId}` : null;
-  const shownSplitPaneRef = useRef(splitPaneKey);
+  const shownSplitPaneRef = useRef({ key: splitPaneKey, pane: focusedWorkbenchPane });
   useEffect(() => {
     const previous = shownSplitPaneRef.current;
-    shownSplitPaneRef.current = splitPaneKey;
-    if (!splitPaneKey || splitPaneKey === previous || isMobile) return;
-    return focusPaneComposerSoon("secondary");
-  }, [isMobile, splitPaneKey]);
+    shownSplitPaneRef.current = { key: splitPaneKey, pane: focusedWorkbenchPane };
+    if (isMobile || window.matchMedia("(pointer: coarse)").matches || splitPaneKey === previous.key) return;
+    if (focusedWorkbenchPane === "secondary" || previous.pane === "secondary") {
+      return focusPaneComposerSoon(focusedWorkbenchPane);
+    }
+  }, [focusedWorkbenchPane, isMobile, splitPaneKey]);
 
   useEffect(() => {
     if (isMobile && sidePanelOpen) setNarrowPane("panel");
@@ -682,8 +698,11 @@ export function SessionPage(props: SessionPageProps) {
   });
   const { isPoppedOut: browserIsPoppedOut, placeOpenedBrowser, handlePanelClosed: handleBrowserPanelClosed } = browserPresentation;
   const sessionRunsLocally = fileOriginForRuntime({ desktop: isElectronRuntime(), serverUrl: props.openworkServerClient?.baseUrl, sandboxBackend: props.selectedWorkspaceDisplay.sandboxBackend }) === "local";
-  const compactChrome = !isMobile && !props.mainContentHeaderActionsRef && isElectronRuntime();
+  const nativeShell = isElectronRuntime();
+  const compactChrome = !isMobile && !props.mainContentHeaderActionsRef && (nativeShell || props.serverlessWorkspace === true);
+  const nativeSignIn = compactChrome && nativeShell;
   const flatPanes = compactChrome && !props.developerMode && props.primarySurface !== "flat";
+  const showRail = props.developerMode || (!compactChrome && (nativeShell || hasArtifactTargets));
   const [primaryChatElement, setPrimaryChatElement] = useState<HTMLElement | null>(null);
   const computerUse = isElectronRuntime();
   useComputerEndTurn(props.runtimeSessionStatusById, computerUse);
@@ -774,6 +793,28 @@ export function SessionPage(props: SessionPageProps) {
     (chatSessionId: string) => panelSessionForItemFrom(chatSessionId) ?? chatSessionId,
     [panelSessionForItemFrom],
   );
+  const fileService = props.serverlessWorkspace ? props.fileService ?? null : null;
+  const officeVisualReview = useOfficeVisualReview();
+  const presentFilePreview = useCallback((fileTarget: OpenTarget, sessionId: string | null) => {
+    const tabSessionId = panelSessionForItemFrom(sessionId);
+    if (!tabSessionId) return;
+    openTab(tabSessionId, {
+      id: fileTarget.id,
+      type: "artifact",
+      label: fileTarget.name,
+      preview: fileTarget.preview,
+      target: fileTarget,
+    });
+    openOwnerSidePanel(tabSessionId);
+  }, [openOwnerSidePanel, openTab, panelSessionForItemFrom]);
+  const presentMarkdownDelivery = useCallback((target: OpenTarget) => {
+    if (!officeVisualReview || sidePanelOpen || splitSession || activeWorkbenchPane !== "primary" || !props.selectedSessionId
+      || useUiStateStore.getState().sidePanelState[primarySidePanelSessionKey] != null) return;
+    const available = panelGroupRef.current?.clientWidth ?? window.innerWidth;
+    const readingWidth = Math.min(680, Math.round(available * 0.48));
+    setBrowserPanelDefaultWidth(width => Math.max(width, readingWidth));
+    presentFilePreview(target, props.selectedSessionId);
+  }, [activeWorkbenchPane, officeVisualReview, presentFilePreview, primarySidePanelSessionKey, props.selectedSessionId, sidePanelOpen, splitSession]);
   const openTargetForRuntime = useCallback((runtime: {
     client: OpenworkServerClient | null;
     runtimeWorkspaceId: string | null;
@@ -781,7 +822,13 @@ export function SessionPage(props: SessionPageProps) {
     workspaceType?: WorkspaceInfo["workspaceType"];
     sandboxBackend?: string | null;
   }, target: OpenTarget, options?: OpenTargetOptions, sourceSessionId?: string) => {
+    const appPath = options?.appPath;
+    const namedApp = appPath !== undefined;
     if (target.kind === "url" || target.preview === "browser") {
+      if (namedApp) {
+        toast.error(t("file_actions.named_app_failed", { file: target.name, app: options?.appName ?? appPath }));
+        return;
+      }
       const url = browserUrlForTarget(target);
       if (isElectronRuntime()) {
         if (options?.external) {
@@ -804,79 +851,15 @@ export function SessionPage(props: SessionPageProps) {
       return;
     }
 
-    const origin = fileOriginForRuntime({ desktop: isElectronRuntime(), serverUrl: runtime.client?.baseUrl, sandboxBackend: runtime.sandboxBackend });
-    const showUnavailable = (message = unavailableFileMessage(origin)) => {
-      toast.info(message, {
-        action: {
-          label: "Copy path",
-          onClick: () => {
-            void navigator.clipboard.writeText(target.value).catch(() => toast.info("Select the path in the message to copy it."));
-          },
-        },
-      });
-    };
-    const reportOpenError = () => showUnavailable();
-    const canOpenLocally = isElectronRuntime() && origin === "local";
-    const sessionId = sourceSessionId ?? panelSessionId;
-
-    const openNative = (path: string, action: "open" | "reveal") => {
-      if (!canOpenLocally) { showUnavailable(); return Promise.resolve(); }
-      if (options?.appPath && action === "open") return openDesktopWithApp(path, options.appPath, runtime.workspaceRoot);
-      return openDesktopWorkspaceFile(runtime.workspaceRoot, path, { reveal: action === "reveal" }).then((result) => {
-        if (result === "unavailable") showUnavailable();
-        else if (result === "revealed" && action !== "reveal") toast.info("This file points outside the workspace, so it was shown in its folder instead.");
-      });
-    };
-
-    const openWorkspaceFile = (fileTarget: OpenTarget) => {
-      if (options?.external || !isCollectibleArtifactTarget(fileTarget)) {
-        if (!canOpenLocally || !isOpenableFileTarget(fileTarget)) { showUnavailable(); return; }
-        const native = nativeFileAction(runtime.workspaceRoot, fileTarget.resolvedPath ?? fileTarget.value, options);
-        if (!native) {
-          showUnavailable();
-          return;
-        }
-        void openNative(native.path, native.action).catch(reportOpenError);
-        return;
-      }
-
-      const tabSessionId = panelSessionForItemFrom(sessionId ?? null);
-      if (!tabSessionId) return;
-      openTab(tabSessionId, {
-        id: fileTarget.id,
-        type: "artifact",
-        label: fileTarget.name,
-        preview: fileTarget.preview,
-        target: fileTarget,
-      });
-      openOwnerSidePanel(tabSessionId);
-    };
-
-    const { client, runtimeWorkspaceId } = runtime;
-    void (async () => {
-      const plan = await planFileOpen(target, {
-        origin,
-        workspaceRoot: runtime.workspaceRoot,
-        homeDir: canOpenLocally ? await getCachedDesktopHomeDir() : null,
-        canOpenLocally,
-        reveal: options?.reveal,
-        sessionTargets: options?.sessionTargets,
-        findOnComputer: canOpenLocally ? resolveDesktopChatFilePath : undefined,
-        findInWorkspace: client && runtimeWorkspaceId
-          ? (lookup, lookupOptions) => resolveCollectibleOpenTarget(client, runtimeWorkspaceId, lookup, sessionId, { search: lookupOptions?.search ?? true })
-          : undefined,
-      });
-      if (plan.kind === "workspace") {
-        openWorkspaceFile(plan.target);
-        return;
-      }
-      if (plan.kind === "unavailable") {
-        showUnavailable(plan.message);
-        return;
-      }
-      await openNative(plan.path, plan.action);
-    })().catch(reportOpenError);
-  }, [browserUrlForTarget, createBrowserTab, openOwnerSidePanel, openTab, panelSessionForItemFrom, panelSessionId]);
+    const sessionId = sourceSessionId ?? panelSessionId ?? undefined;
+    if (fileService && !namedApp && target.kind === "file") {
+      const preview = target.preview === "external" ? "code" : target.preview;
+      presentFilePreview({ ...target, preview, computerRevision: target.computerRevision ?? fileService.revision ?? undefined }, sessionId ?? null);
+      return;
+    }
+    void openSessionFile({ ...runtime, desktop: isElectronRuntime(), officeVisualReview }, target, options, sessionId,
+      (fileTarget) => presentFilePreview(fileTarget, sessionId ?? null));
+  }, [browserUrlForTarget, createBrowserTab, fileService, openOwnerSidePanel, panelSessionId, officeVisualReview, presentFilePreview]);
   const openTarget = useCallback((target: OpenTarget, options?: OpenTargetOptions, sourceSessionId?: string) => {
     openTargetForRuntime({
       client: props.openworkServerClient,
@@ -1089,47 +1072,6 @@ export function SessionPage(props: SessionPageProps) {
     [props.selectedSessionId, props.selectedWorkspaceId, props.sidebar.workspaceSessionGroups],
   );
   useEffect(() => {
-    if (pendingConversationHistoryNavigation) {
-      if (
-        pendingConversationHistoryNavigation.history.workspaceId === props.selectedWorkspaceId &&
-        pendingConversationHistoryNavigation.targetSessionId === historySessionId
-      ) {
-        setConversationHistory(pendingConversationHistoryNavigation.history);
-        setPendingConversationHistoryNavigation(null);
-        return;
-      }
-      if (
-        pendingConversationHistoryNavigation.fromWorkspaceId === props.selectedWorkspaceId &&
-        pendingConversationHistoryNavigation.fromSessionId === historySessionId
-      ) {
-        return;
-      }
-      setPendingConversationHistoryNavigation(null);
-    }
-
-    setConversationHistory((current) => syncConversationTabHistory(
-      current,
-      props.selectedWorkspaceId,
-      historySessionId,
-      splitSession?.sessionId ?? null,
-    ));
-  }, [
-    historySessionId,
-    openWorkbenchTab,
-    pendingConversationHistoryNavigation,
-    props.selectedWorkspaceId,
-    props.sidebar.workspaceSessionGroups,
-    setWorkbenchSplit,
-    splitSession,
-  ]);
-  useEffect(() => {
-    if (!pendingConversationHistoryNavigation) return undefined;
-    const id = window.setTimeout(() => {
-      setPendingConversationHistoryNavigation((current) => current === pendingConversationHistoryNavigation ? null : current);
-    }, 5000);
-    return () => window.clearTimeout(id);
-  }, [pendingConversationHistoryNavigation]);
-  useEffect(() => {
     props.onSessionTabsChange?.(sessionTabs.filter((tab) => !tab.draftDestination));
   }, [sessionTabs, props.onSessionTabsChange]);
   const sessionActionTitle = sessionActionTarget?.title ?? "";
@@ -1140,10 +1082,12 @@ export function SessionPage(props: SessionPageProps) {
   const showWorkspaceSetupEmptyState = props.workspaces.length === 0 && !props.selectedSessionId;
   const compactHeaderTitle = compactChrome && !props.primaryTitle && !props.mainContentTitle && !showWorkspaceSetupEmptyState;
   const showStartupSkeleton =
+    !props.startupComposerRef &&
     !bootOverlayVisible &&
     !props.primarySlot &&
     !hasMainContentTakeover &&
     !props.selectedSessionId &&
+    !props.onOpenCloudChat &&
     !props.clientConnected &&
     props.startupPhase !== "sessionIndexReady" &&
     props.startupPhase !== "firstSessionReady" &&
@@ -1174,24 +1118,30 @@ export function SessionPage(props: SessionPageProps) {
     props.openworkServerToken?.trim() ||
     props.openworkServerClient?.token?.trim() ||
     "";
+  const hasWorkspaceRuntime = Boolean(props.openworkServerClient) || props.serverlessWorkspace === true;
   const canRenderReactSurface = Boolean(
     props.selectedSessionId &&
       props.runtimeWorkspaceId &&
-      props.openworkServerClient &&
+      hasWorkspaceRuntime &&
       reactSessionBaseUrl &&
       reactSessionToken &&
       props.surface,
   );
   const canRenderSplitSurface = Boolean(canRenderReactSurface && splitSession);
-  const sideQuestionsEnabled = useDesktopFeature("sideQuestions");
-  const sideQuestionEndpoint = useMemo(() => sideQuestionsEnabled && props.surface && reactSessionToken && isOpencodeV2BaseUrl(reactSessionBaseUrl)
-    ? { opencodeBaseUrl: reactSessionBaseUrl, workspaceRoot: props.surface.workspaceRoot ?? "", openworkToken: reactSessionToken } : null,
-  [props.surface, reactSessionBaseUrl, reactSessionToken, sideQuestionsEnabled]);
-  const sideChatSessionId = props.selectedSessionId;
-  const sideChat = useMemo(() => sideQuestionEndpoint && sideChatSessionId ? {
-    content: <SideQuestionPanel key={sideChatSessionId} sessionId={sideChatSessionId} endpoint={sideQuestionEndpoint} />,
-    onOpen: () => showSideChatTab(sideChatSessionId),
-  } : undefined, [sideChatSessionId, sideQuestionEndpoint]);
+  const layoutActive = !hasMainContentTakeover && !props.notFoundMessage && (canRenderReactSurface || !showSelectedWorkspaceError);
+  const runPages = useCloudChatAccess(useRemoteHelperScope()).enabled;
+  const fileActionController = useMemo(() => createFileActionController({
+    officeVisualReview,
+    runtimeKey: fileActionRuntimeKey(props.openworkServerClient, props.selectedWorkspaceRoot),
+    desktop: isElectronRuntime(),
+    os: fileActionDesktopOs(),
+    client: props.openworkServerClient,
+    workspaceId: props.runtimeWorkspaceId,
+    workspaceRoot: props.selectedWorkspaceRoot,
+    sandboxBackend: props.selectedWorkspaceDisplay.sandboxBackend,
+    sessionId: panelSessionId ?? undefined,
+    onPreview: (target, sourceSessionId) => openTarget(target, { intent: "preview" }, sourceSessionId),
+  }), [officeVisualReview, props.openworkServerClient, props.runtimeWorkspaceId, props.selectedWorkspaceRoot, props.selectedWorkspaceDisplay.sandboxBackend, panelSessionId, openTarget]);
   const paneRuntimeFor = (pane: WorkbenchSessionTab): SessionPagePaneRuntime => {
     const paneWorkspaceTitle = pane.workspaceTitle ?? workspaceTitleForId(props.sidebar.workspaceSessionGroups, pane.workspaceId);
     if (pane.workspaceId !== props.selectedWorkspaceId) {
@@ -1204,7 +1154,7 @@ export function SessionPage(props: SessionPageProps) {
     }
     if (
       props.runtimeWorkspaceId
-      && props.openworkServerClient
+      && hasWorkspaceRuntime
       && reactSessionBaseUrl
       && reactSessionToken
       && props.surface
@@ -1215,6 +1165,7 @@ export function SessionPage(props: SessionPageProps) {
         workspaceTitle: paneWorkspaceTitle,
         workspaceRoot: props.selectedWorkspaceRoot,
         workspaceType: props.selectedWorkspaceDisplay.workspaceType,
+        sandboxBackend: props.selectedWorkspaceDisplay.sandboxBackend,
         runtimeWorkspaceId: props.runtimeWorkspaceId,
         opencodeBaseUrl: reactSessionBaseUrl,
         openworkToken: reactSessionToken,
@@ -1268,18 +1219,6 @@ export function SessionPage(props: SessionPageProps) {
   const archiveLabel = currentSessionArchive?.archived
     ? t("session_management.unarchive_session")
     : t("session_management.archive_session");
-  const canGoBackInConversationHistory = !pendingConversationHistoryNavigation && canNavigateSelectedConversationHistory(
-    conversationHistory,
-    props.selectedWorkspaceId,
-    historySessionId,
-    "back",
-  );
-  const canGoForwardInConversationHistory = !pendingConversationHistoryNavigation && canNavigateSelectedConversationHistory(
-    conversationHistory,
-    props.selectedWorkspaceId,
-    historySessionId,
-    "forward",
-  );
 
   const openSessionTab = useCallback((workspaceId: string, sessionId: string) => {
     openWorkbenchTab({
@@ -1298,20 +1237,37 @@ export function SessionPage(props: SessionPageProps) {
       openTab: workbench.openTab,
       focusPane: workbench.focusPane,
       focusSideChat: workbench.focusSideChat,
-      navigateSplit: workbench.navigateSplit,
+      navigateSplit: parentSideChatsEnabled ? workbench.setSplit : workbench.navigateSplit,
       onOpenSession: props.sidebar.onOpenSession,
     });
-  }, [props.sidebar.onOpenSession]);
+  }, [parentSideChatsEnabled, props.sidebar.onOpenSession]);
 
-  const closeSecondaryWorkbenchPane = useCallback(() => {
-    setWorkbenchSplit(null);
-  }, [setWorkbenchSplit]);
+  const closeSplitPane = (pane: WorkbenchSessionTab) => closeSideChatPane(pane, {
+    parentSideChats: parentSideChatsEnabled,
+    owned: ownedSideChatKeys?.has(workbenchSessionKey(pane)),
+    draftScope: props.newTaskComposer?.draftScope,
+  });
+
+  const maximizeMain = () => {
+    markFeatureUsed("parentSideChats");
+    const workbench = useWorkbenchStore.getState();
+    let keptDraft = false;
+    for (const pane of workbenchSideChatsOf(workbench, workbench.primary)) {
+      if (hasSideChatDraftContent(pane, props.newTaskComposer?.draftScope)) keptDraft = true;
+      else closeSplitPane(pane);
+    }
+    if (keptDraft) toast.info(t("session_management.side_chat_draft_kept"));
+    if (props.selectedSessionId) useSessionFindStore.getState().setLastFocused(props.selectedSessionId);
+    focusWorkbenchPane("primary");
+    if (!isMobile) focusPromptSoon();
+  };
 
   const expandSideChat = useCallback((pane: WorkbenchSessionTab) => {
     if (pane.draftDestination) return;
+    if (parentSideChatsEnabled) markFeatureUsed("parentSideChats");
     removeSideChat(pane);
     openSessionTab(pane.workspaceId, pane.sessionId);
-  }, [openSessionTab, removeSideChat]);
+  }, [openSessionTab, parentSideChatsEnabled, removeSideChat]);
 
   const closePrimaryWorkbenchPane = useCallback(() => {
     if (splitSession) expandSideChat(splitSession);
@@ -1328,28 +1284,79 @@ export function SessionPage(props: SessionPageProps) {
     if (!paneRuntime) return null;
     const paneFocused = activeWorkbenchPane === "secondary" && isSameWorkbenchSession(splitSession, pane);
     const panePending = pane.pendingConversationId ? pendingConversations[pane.pendingConversationId] : undefined;
+    const archived = Boolean(archivedInWorkspace(pane.workspaceId, pane.sessionId));
+    const owned = ownedSideChatKeys?.has(workbenchSessionKey(pane));
+    const archive = parentSideChatsEnabled && !pane.draftDestination && props.onArchiveSession && !props.archiveDisabledReason
+      ? () => {
+        markFeatureUsed("parentSideChats");
+        void props.onArchiveSession?.(pane.sessionId, !archived, pane.workspaceId);
+      } : undefined;
+    const groups = groupsByWorkspace?.[pane.workspaceId];
+    const isPinned = Boolean(pinnedSessionIds?.includes(pane.sessionId));
+    const listed = props.sidebar.workspaceSessionGroups.some(group => group.workspace.id === pane.workspaceId
+      && group.sessions.some(session => session.id === pane.sessionId));
+    const paneOwned = props.parentSideChatIndex?.byWorkspace.get(pane.workspaceId);
+    const paneSessions = props.sidebar.workspaceSessionGroups.find(group => group.workspace.id === pane.workspaceId)?.sessions ?? [];
+    const returnEligibility = paneOwned && !archived && !pane.draftDestination
+      ? returnToParentEligibility(paneSessions, pane.sessionId, paneOwned) : null;
+    const moveToSidebar = owned ? () => props.onPromoteSideChat?.(pane.workspaceId, pane.sessionId) : undefined;
+    const actions = parentSideChatsEnabled && !pane.draftDestination ? buildSessionMenuActions({
+      ...chatGroupMenu(projects?.chatGroups, [pane]),
+      isPinned, isArchived: archived,
+      groups: groups?.groups ?? [], assignedGroupId: groups?.assignments[pane.sessionId] ?? null,
+      onAssignGroup: groupId => {
+        if (groupId) props.onPromoteSideChat?.(pane.workspaceId, pane.sessionId, { showUndo: false });
+        useSessionManagementStore.getState().assignGroup(pane.workspaceId, pane.sessionId, groupId);
+      },
+      onCreateGroup: () => openCreateGroupModal(pane.workspaceId),
+      onTogglePin: () => {
+        if (!isPinned) props.onPromoteSideChat?.(pane.workspaceId, pane.sessionId, { showUndo: false });
+        useSessionManagementStore.getState().togglePin(pane.sessionId);
+      },
+      onRename: listed && props.onRenameSession ? () => openRenameModal(pane.sessionId, pane.workspaceId) : undefined,
+      onMoveToSidebar: moveToSidebar,
+      ...returnToParentMenuProps(returnEligibility, props.onReturnSideChatToParent ? () => props.onReturnSideChatToParent?.(pane.workspaceId, pane.sessionId) : undefined),
+      onOpenAsMain: () => expandSideChat(pane),
+      openAsMainLabel: t("session_management.open_side_chat_full_screen"),
+      onArchive: listed ? archive : undefined,
+      onDelete: listed && props.onDeleteSession ? () => openDeleteModal(pane.sessionId, pane.workspaceId) : undefined,
+    }) : undefined;
+    const focusPane = () => {
+      focusSideChat(pane);
+      if (parentSideChatsEnabled && !pane.draftDestination) useSessionFindStore.getState().setLastFocused(pane.sessionId);
+    };
+    const paneId = sideChatPanelId(pane);
+    const computerSlot = `pane:${paneId}`;
     return (
-      <Fragment key={sideChatPanelId(pane)}>
+      <ComputerHeaderProvider key={paneId} slot={computerSlot} workspaceId={pane.workspaceId}>
                         {!isMobile ? <ResizableHandle /> : null}
                         <ResizablePanel
-                          id={sideChatPanelId(pane)}
+                          id={paneId}
                           minSize={isMobile ? "0px" : "260px"}
                           className="min-h-0 min-w-0"
                           data-workbench-pane="secondary"
                           data-workbench-workspace-id={pane.workspaceId}
                           data-workbench-pane-focused={paneFocused ? "true" : undefined}
-                          onPointerDown={() => focusSideChat(pane)}
-                          onFocusCapture={() => focusSideChat(pane)}
+                          onPointerDown={focusPane}
+                          onFocusCapture={focusPane}
                         >
                           <div className="flex h-full min-h-0 flex-col">
                             <WorkbenchPaneHeader
                               pane="secondary"
+                              layoutActive={layoutActive}
+                              computerSlot={computerSlot}
                               session={pane}
                               workspaceTitle={paneRuntime.workspaceTitle}
                               showWorkspace={crossWorkspaceSplit}
                               focused={paneFocused}
-                              onFocus={() => focusSideChat(pane)}
-                              onClose={() => removeSideChat(pane)}
+                              onFocus={focusPane}
+                              onClose={() => closeSplitPane(pane)}
+                              parentSideChats={parentSideChatsEnabled}
+                              actions={actions}
+                              canFind={parentSideChatsEnabled && paneRuntime.status === "ready"}
+                              onOpenMenu={parentSideChatsEnabled ? () => markFeatureUsed("parentSideChats") : undefined}
+                              onArchive={!archived && listed ? archive : undefined}
+                              closeDisabled={!canCloseSideChatPane(pane, parentSideChatsEnabled)}
                               onExpand={pane.draftDestination ? undefined : () => expandSideChat(pane)}
                               status={props.sidebar.sessionStatusById[pane.sessionId]}
                               attentionLabel={props.sidebar.sessionAttentionLabelById?.[pane.sessionId]}
@@ -1365,6 +1372,7 @@ export function SessionPage(props: SessionPageProps) {
                                   onOpenProviderAuth={props.onOpenProviderAuth}
                                   composer={{
                                     ...props.newTaskComposer,
+                                    ...(parentSideChatsEnabled ? { workspaceId: pane.workspaceId } : {}),
                                     draftOwnerKey: newSessionDraftOwnerKey(props.newTaskComposer.draftScope, pane.draftDestination),
                                     draftSessionId: pane.sessionId,
                                     destination: pane.draftDestination,
@@ -1391,6 +1399,7 @@ export function SessionPage(props: SessionPageProps) {
                                   onRestoreSession={async () => { await props.onArchiveSession?.(pane.sessionId, false, pane.workspaceId); }}
                                   isControlTarget={paneFocused}
                                   chatPane="secondary"
+                                  onFindShortcut={parentSideChatsEnabled ? () => markFeatureUsed("parentSideChats") : undefined}
                                   opencodeBaseUrl={paneRuntime.opencodeBaseUrl}
                                   openworkToken={paneRuntime.openworkToken}
                                   onOpenTarget={(target, options, sourceSessionId) => openTargetForRuntime({
@@ -1419,17 +1428,18 @@ export function SessionPage(props: SessionPageProps) {
                               </div>
                             ) : (
                               <UnavailableWorkbenchPane
+                                layoutActive={layoutActive}
                                 workspaceTitle={paneRuntime.workspaceTitle}
                                 message={paneRuntime.message}
                                 onRetry={() => void Promise.resolve(
                                   props.sidebar.onRetryWorkspace(paneRuntime.workspaceId),
                                 )}
-                                onClose={() => removeSideChat(pane)}
+                                onClose={() => closeSplitPane(pane)}
                               />
                             )}
                           </div>
                         </ResizablePanel>
-      </Fragment>
+      </ComputerHeaderProvider>
     );
   };
 
@@ -1448,15 +1458,15 @@ export function SessionPage(props: SessionPageProps) {
       const parentID = session.parentID?.trim() || session.openworkSessionLink?.parentID;
       if (!parentID) return null;
       const parent = group.sessions.find((entry) => entry.id === parentID);
-      if (!parent) return null;
+      if (!parent && !(props.surface?.readOnlyChildSessions && session.parentID)) return null;
       return {
         workspaceId: group.workspace.id,
-        sessionId: parent.id,
-        title: getDisplaySessionTitle(parent.title),
+        sessionId: parentID,
+        title: parent ? getDisplaySessionTitle(parent.title) : "",
       };
     }
     return null;
-  }, [props.selectedSessionId, props.sidebar.workspaceSessionGroups]);
+  }, [props.selectedSessionId, props.sidebar.workspaceSessionGroups, props.surface?.readOnlyChildSessions]);
 
   const returnFromChild = useCallback(() => {
     if (!parentSessionLink) return;
@@ -1512,25 +1522,6 @@ export function SessionPage(props: SessionPageProps) {
     workbenchPrimary,
   ]);
   useControlAction(focusWorkbenchSessionControlAction);
-
-  const navigateConversationHistory = useCallback((direction: ConversationHistoryDirection) => {
-    if (!canNavigateSelectedConversationHistory(
-      conversationHistory,
-      props.selectedWorkspaceId,
-      historySessionId,
-      direction,
-    )) return;
-    const next = navigateConversationTabHistory(conversationHistory, direction);
-    if (!next.entry) return;
-    setPendingConversationHistoryNavigation({
-      history: next.history,
-      fromWorkspaceId: props.selectedWorkspaceId,
-      fromSessionId: historySessionId,
-      targetSessionId: next.entry.sessionId,
-      targetSplitSessionId: next.entry.splitSessionId,
-    });
-    props.sidebar.onOpenSession(next.history.workspaceId, next.entry.sessionId);
-  }, [conversationHistory, historySessionId, props.selectedWorkspaceId, props.sidebar]);
 
   useEffect(() => {
     if (!showSessionLoadingState) {
@@ -1609,10 +1600,65 @@ export function SessionPage(props: SessionPageProps) {
     try {
       await props.onDeleteSession(target.sessionId, target.workspaceId);
       setDeleteOpen(false);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
     } finally {
       setDeleteBusy(false);
     }
   };
+
+  const showStartSideChat = parentSideChatsEnabled && Boolean(workbenchPrimary && props.selectedSessionId && !props.primarySlot
+    && !hasMainContentTakeover && !archivedInWorkspace(props.selectedWorkspaceId, props.selectedSessionId));
+  const openSideChatPanes = useMemo(() => parentSideChatsEnabled ? new Map(
+    (canRenderSplitSurface && !props.primarySlot && !hasMainContentTakeover ? visibleSidePanes : [])
+      .map(pane => [workbenchSessionKey(pane), pane]),
+  ) : undefined, [canRenderSplitSurface, hasMainContentTakeover, parentSideChatsEnabled, props.primarySlot, visibleSidePanes]);
+  const focusedSideChatPane = activeWorkbenchPane === "secondary" && splitSession
+    ? openSideChatPanes?.get(workbenchSessionKey(splitSession)) : undefined;
+  const openSidebarSideChat = (workspaceId: string, parentId: string, chat: { id: string; title?: string }) => {
+    const workspaceTitle = workspaceTitleForId(props.sidebar.workspaceSessionGroups, workspaceId);
+    const owner = { workspaceId, sessionId: parentId, workspaceTitle,
+      title: sessionTitleForId(props.sidebar.workspaceSessionGroups, parentId, workspaceId) };
+    markFeatureUsed("parentSideChats");
+    useWorkbenchStore.getState().openSideChatForOwner(owner, { workspaceId, workspaceTitle, sessionId: chat.id, title: chat.title }, {
+      activateOwner: true,
+    });
+    if (!isSameWorkbenchSession(owner, workbenchPrimary)) props.sidebar.onOpenSession(workspaceId, parentId);
+    if (!isMobile) focusPaneComposerSoon("secondary");
+  };
+  const sideChatCreateDisabledReason = props.sideChatCreateDisabledReason
+    ?? (props.sidebar.newTaskDisabled ? t("session_management.side_chat_parent_unavailable") : undefined);
+  const startSideChat = () => {
+    if (workbenchPrimary) {
+      props.sidebar.onCreateSplitTaskInWorkspace(workbenchPrimary.workspaceId);
+    }
+  };
+  const startSideChatButton = showStartSideChat && workbenchPrimary ? (
+    <PublicPart path="session.header.startSideChat" active={layoutActive} value={{
+      label: t("session_management.start_side_chat"), Icon: Columns2, disabled: Boolean(sideChatCreateDisabledReason),
+    }}>
+      {({ label, Icon, disabled }) => <Tooltip>
+        <TooltipTrigger render={
+          <span className="hidden lg:inline-flex" tabIndex={disabled ? 0 : undefined}>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              className="rounded-xl text-gray-10 transition-colors hover:bg-muted hover:text-foreground"
+              aria-label={label}
+              data-start-side-chat-button
+              disabled={disabled}
+              onClick={startSideChat}
+            >
+              <Icon size={16} strokeWidth={1.5} />
+            </Button>
+          </span>
+        } />
+        <TooltipContent>{sideChatCreateDisabledReason ?? label}</TooltipContent>
+      </Tooltip>}
+    </PublicPart>
+  ) : null;
+  const deleteBlockedBySideChats = Boolean(sessionActionTarget && props.parentSideChatIndex?.byWorkspace
+    .get(sessionActionTarget.workspaceId)?.childrenOf(sessionActionTarget.sessionId).length);
 
   const sidePanelContent = extensionSidePane ? (
     <extensionSidePane.Pane sessionId={extensionSidePane.sessionId} titlebar={flatPanes} onClose={closeRightPane} />
@@ -1620,9 +1666,11 @@ export function SessionPage(props: SessionPageProps) {
     <div className={cn("flex h-full min-h-0 flex-col", !flatPanes && "bg-background")}>
       {flatPanes ? (
         <div data-panel-titlebar className="window-titlebar flex shrink-0 items-center justify-end px-2 electron:titlebar-drag">
-          <Button variant="ghost" size="icon-sm" className="rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground titlebar-no-drag" aria-label="Close side panel" title="Close side panel" onClick={closeRightPane}>
-            <PanelRight size={16} />
-          </Button>
+          <PublicPart path="session.header.closeSettings" active={layoutActive} value={{ label: "Close side panel", Icon: PanelRight }}>
+            {({ label, Icon }) => <Button variant="ghost" size="icon-sm" className="rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground titlebar-no-drag" aria-label={label} title={label} onClick={closeRightPane}>
+              <Icon size={16} />
+            </Button>}
+          </PublicPart>
         </div>
       ) : null}
       <div className={cn("flex min-h-0 flex-1 flex-col overflow-y-auto", flatPanes && "rounded-r-[14px] border border-border bg-dls-surface shadow-[0_8px_24px_rgba(15,23,42,0.06)] dark:shadow-[0_10px_30px_rgba(0,0,0,0.45)]")}>{props.settingsSlot}</div>
@@ -1633,8 +1681,9 @@ export function SessionPage(props: SessionPageProps) {
       client={props.openworkServerClient}
       workspaceId={props.runtimeWorkspaceId}
       workspaceRoot={props.selectedWorkspaceRoot}
-      onOpenTarget={openTarget}
-      isLocalWorkspace={sessionRunsLocally}
+      runPages={runPages}
+      fileService={fileService}
+      fileActionController={fileService ? undefined : fileActionController}
       onClose={closeRightPane}
       compactChrome={compactChrome}
       titlebar={flatPanes}
@@ -1647,14 +1696,23 @@ export function SessionPage(props: SessionPageProps) {
       onOpenFiles={openArtifactRailPane}
       browserPresentation={browserPresentation.enabled ? { onPresent: browserPresentation.present } : undefined}
       browserShownElsewhere={browserPresentation.mode === "fullscreen"}
-      sideChat={sideChat}
       onOpenRemoteTask={props.onOpenRemoteTask}
     />
   ) : null;
 
-  const sessionHeader = sidebarOnlyChrome ? <div className="flex min-w-0 shrink-0 items-end gap-2 pe-2">
-            <MobileChatNavigation />
+  const projectCrumb = (
+    <PublicPart path="session.header.workspace" active={layoutActive} value={{ interactive: Boolean(inProject && props.selectedSessionId) }}>
+      {inProject && props.selectedSessionId
+        ? <button type="button" className="max-w-full truncate hover:text-foreground hover:underline" onClick={() => props.sidebar.onCreateTaskInWorkspace(props.selectedWorkspaceId, groupId)}>{workspaceName}</button>
+        : workspaceName}
+    </PublicPart>
+  );
+  const sessionHeader = (
+        <PublicPart path="session.header" active={layoutActive} value={{ mobile: isMobile, split: canRenderSplitSurface, panelOpen: sidePanelOpen }}>
+          {sidebarOnlyChrome ? <div className="flex min-w-0 shrink-0 items-end gap-2 pe-2">
+            <MobileChatNavigation layoutActive={layoutActive} />
             <extensions.HeaderTitle sessionId={props.selectedSessionId}>{null}</extensions.HeaderTitle>
+            <SessionHeaderComputerSlot slot="primary" className="titlebar-no-drag" />
           </div> : <header
             data-session-header
             data-sidebar-hidden={!shellConfig.sidebar || !sidebarOpen || isMobile}
@@ -1662,8 +1720,8 @@ export function SessionPage(props: SessionPageProps) {
             className={cn(
               "window-titlebar relative flex shrink-0 items-center justify-between gap-3 border-b border-border bg-dls-surface px-3 electron:titlebar-drag @container/titlebar lg:px-4 mac:bg-transparent",
               "[&_[data-session-centered-title]]:absolute [&_[data-session-centered-title]]:left-1/2 [&_[data-session-centered-title]]:max-w-[32%] [&_[data-session-centered-title]]:-translate-x-1/2 lg:[&_[data-session-title-panel-open=true]]:left-[calc(50%-9.375rem)]",
-              props.mainContentHeaderActionsRef ? "min-h-13" : flatPanes ? "lg:px-3" : compactChrome && !props.developerMode ? "lg:pr-2" : "lg:pr-1",
-              props.primarySurface !== "flat" && "lg:border-b-0",
+              props.mainContentHeaderActionsRef ? "min-h-13" : flatPanes ? "lg:px-3" : !showRail ? "lg:pr-2" : "lg:pr-1",
+              props.primarySurface !== "flat" && "lg:border-b-0 lg:bg-transparent",
               (!shellConfig.sidebar || !sidebarOpen || isMobile) && "mac:mac-window-controls-inset",
             )}
           >
@@ -1671,91 +1729,92 @@ export function SessionPage(props: SessionPageProps) {
               {shellConfig.sidebar ? <MainSidebarControls onOpenSessionSearch={props.sidebar.onOpenSessionSearch} /> : null}
               {props.primaryHeader && !hasMainContentTakeover ? props.primaryHeader : null}
               {!props.primaryHeader && parentSessionLink && !props.primarySlot && !hasMainContentTakeover ? (
-                <Tooltip>
-                  <TooltipTrigger
-                    render={
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        className="h-6 shrink-0 cursor-pointer gap-1 rounded-lg px-1.5 text-[12px] text-gray-10 transition-colors hover:bg-muted hover:text-foreground titlebar-no-drag"
-                        data-parent-session-back={parentSessionLink.sessionId}
-                        aria-label={`Back to ${parentSessionLink.title || "parent chat"}`}
-                        onClick={returnFromChild}
-                      >
-                        <ArrowLeft size={14} />
-                        <span className="max-w-40 truncate max-lg:hidden">
-                          {parentSessionLink.title || t("session.default_title")}
-                        </span>
-                      </Button>
-                    }
-                  />
-                  <TooltipContent>Back to parent chat</TooltipContent>
-                </Tooltip>
+                <PublicPart path="session.header.parent" active={layoutActive} value={{ label: "Back to parent chat", Icon: ArrowLeft }}>
+                  {({ label, Icon }) => <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="h-6 shrink-0 cursor-pointer gap-1 rounded-lg px-1.5 text-[12px] text-gray-10 transition-colors hover:bg-muted hover:text-foreground titlebar-no-drag"
+                          data-parent-session-back={parentSessionLink.sessionId}
+                          aria-label={parentSessionLink.title && label === "Back to parent chat" ? `Back to ${parentSessionLink.title}` : label}
+                          onClick={returnFromChild}
+                        >
+                          <Icon size={14} />
+                          <span className="max-w-40 truncate max-lg:hidden">
+                            {parentSessionLink.title || t("session.default_title")}
+                          </span>
+                        </Button>
+                      }
+                    />
+                    <TooltipContent>{label}</TooltipContent>
+                  </Tooltip>}
+                </PublicPart>
               ) : null}
               {props.primaryHeader && !hasMainContentTakeover ? null : <extensions.HeaderTitle
                 sessionId={props.primaryTitle || props.mainContentTitle ? null : props.selectedSessionId}
                 layout={compactHeaderTitle ? "compact" : undefined}
               >
-                {compactHeaderTitle ? (
-                  <nav aria-label="Breadcrumb" className="flex min-w-0 items-center gap-1 text-[13px] titlebar-no-drag" data-session-header-workspace={workspaceName}>
-                    <span className="max-w-40 shrink-0 truncate px-1 text-dls-secondary">{workspaceName}</span>
-                    <span aria-hidden="true" className="text-dls-secondary/50">/</span>
-                    {!showSessionHeaderFind && !props.currentSessionMenuActions ? (
-                      <h1 data-session-header-title className="truncate px-1.5 text-[13px] font-medium text-dls-text">{selectedSessionTitle || t("session.default_title")}</h1>
-                    ) : <DropdownMenu>
-                      <DropdownMenuTrigger
-                        render={
-                          <Button variant="ghost" size="sm" className="h-7 min-w-0 gap-1 rounded-lg px-1.5 font-normal text-dls-text" aria-label="Session menu" data-session-header-menu>
-                            <h1 data-session-header-title className="truncate text-[13px] font-medium">{selectedSessionTitle || t("session.default_title")}</h1>
-                            <ChevronDown className="size-3.5 shrink-0 text-dls-secondary" />
-                          </Button>
-                        }
-                      />
-                      <DropdownMenuContent align="start" className={cn("w-56", COMPACT_MENU_CONTENT_CLASS)}>
-                        {showSessionHeaderFind && findButtonSessionId ? (
-                          <DropdownMenuItem onClick={() => useSessionFindStore.getState().openFind({ sessionId: findButtonSessionId })}>
-                            <TextSearch className="size-4" />
-                            Find in conversation
-                            <DropdownMenuShortcut>{isMacPlatform() ? "⌘F" : "Ctrl+F"}</DropdownMenuShortcut>
-                          </DropdownMenuItem>
-                        ) : null}
-                        {showSessionHeaderFind && props.currentSessionMenuActions ? <DropdownMenuSeparator /> : null}
-                        {props.currentSessionMenuActions ? <ActionMenuItems actions={props.currentSessionMenuActions} variant="dropdown" /> : null}
-                      </DropdownMenuContent>
-                    </DropdownMenu>}
-                    <Tooltip>
-                      <TooltipTrigger
-                        render={
-                          <span className="relative ms-1 inline-flex size-6 shrink-0 items-center justify-center text-dls-secondary" data-session-header-origin={sessionRunsLocally ? "local" : "remote"}>
-                            {sessionRunsLocally ? <Laptop className="size-4" strokeWidth={1.5} /> : <Cloud className="size-4" strokeWidth={1.5} />}
-                            <span className={cn("absolute end-0.5 top-0.5 size-1.5 rounded-full ring-2 ring-background", props.clientConnected ? "bg-green-9" : "bg-amber-9")} />
-                          </span>
-                        }
-                      />
-                      <TooltipContent>{sessionRunsLocally ? "Runs on this computer" : "Runs remotely"} · {props.clientConnected ? "Connected" : "Not connected"}</TooltipContent>
-                    </Tooltip>
-                  </nav>
-                ) : <>
-                  <h1 data-session-header-title className={cn("truncate font-medium text-dls-text", !isElectronRuntime() && !props.primaryTitle && !props.mainContentTitle && "max-lg:hidden", props.mainContentHeaderActionsRef ? "text-base leading-6" : "text-[13px]")}>
-                    {props.primaryTitle
-                      ? props.primaryTitle
-                      : props.mainContentTitle
-                      ? props.mainContentTitle
-                      : showWorkspaceSetupEmptyState
-                      ? t("session.create_or_connect_workspace")
-                      : selectedSessionTitle || t("session.default_title")}
-                  </h1>
-                  {!props.primaryTitle && !props.mainContentTitle && !showWorkspaceSetupEmptyState ? (
-                    <span
-                      className="hidden min-w-0 shrink-0 items-center gap-1.5 text-[12px] text-dls-secondary lg:flex"
-                      data-session-header-workspace={workspaceName}
-                    >
-                      <span aria-hidden="true">·</span>
-                      <span className="max-w-40 truncate">{workspaceName}</span>
-                    </span>
-                  ) : null}
-                </>}
+                <PublicPart path="session.header.heading" active={layoutActive} value={{ project: Boolean(projectPage) }}>
+                  {projectPage && !props.primaryTitle && !props.mainContentTitle && !showWorkspaceSetupEmptyState ? (
+                    <h1 data-session-header-title className="truncate text-[13px] font-medium text-dls-text">{projectPage.name}</h1>
+                  ) : compactHeaderTitle ? (
+                    <PublicPart path="session.header.breadcrumb" active={layoutActive} value={{ label: "Breadcrumb" }}>
+                      {({ label }) => <nav aria-label={label} className="flex min-w-0 items-center gap-1 text-[13px] titlebar-no-drag" data-session-header-workspace={workspaceName}>
+                        <span className="max-w-40 shrink-0 truncate px-1 text-dls-secondary">{projectCrumb}</span>
+                        <span aria-hidden="true" className="text-dls-secondary/50">/</span>
+                        {!showSessionHeaderFind && !props.currentSessionMenuActions ? (
+                          <h1 data-session-header-title className="truncate px-1.5 text-[13px] font-medium text-dls-text">{projects?.active && !props.selectedSessionId ? t("projects.new_chat") : selectedSessionTitle || t("session.default_title")}</h1>
+                        ) : parentSideChatsEnabled ? <SessionTitleMenu main layoutActive={layoutActive} title={selectedSessionTitle || t("session.default_title")}
+                          sessionId={showSessionHeaderFind ? findButtonSessionId : null} actions={props.currentSessionMenuActions} /> : <DropdownMenu>
+                          <PublicPart path="session.header.menu" active={layoutActive} value={{ label: t("session_management.session_menu"), Icon: ChevronDown }}>
+                            {({ label, Icon }) => <DropdownMenuTrigger
+                              render={
+                                <Button variant="ghost" size="sm" className="h-7 min-w-0 gap-1 rounded-lg px-1.5 font-normal text-dls-text" aria-label={label} data-session-header-menu>
+                                  <h1 data-session-header-title className="truncate text-[13px] font-medium">{selectedSessionTitle || t("session.default_title")}</h1>
+                                  <Icon className="size-3.5 shrink-0 text-dls-secondary" />
+                                </Button>
+                              }
+                            />}
+                          </PublicPart>
+                          <DropdownMenuContent align="start" className={cn("w-56", COMPACT_MENU_CONTENT_CLASS)}>
+                            {showSessionHeaderFind && findButtonSessionId ? (
+                              <SessionTitleFind main layoutActive={layoutActive} sessionId={findButtonSessionId} />
+                            ) : null}
+                            {showSessionHeaderFind && props.currentSessionMenuActions ? <DropdownMenuSeparator /> : null}
+                            {props.currentSessionMenuActions ? <ActionMenuItems actions={props.currentSessionMenuActions} variant="dropdown" /> : null}
+                          </DropdownMenuContent>
+                        </DropdownMenu>}
+                        <SessionHeaderOrigin layoutActive={layoutActive} local={sessionRunsLocally} connected={props.clientConnected} />
+                      </nav>}
+                    </PublicPart>
+                  ) : <>
+                    {parentSideChatsEnabled && props.currentSessionMenuActions && !props.primaryTitle && !props.mainContentTitle && !hasMainContentTakeover
+                      ? <SessionTitleMenu main layoutActive={layoutActive} title={selectedSessionTitle || t("session.default_title")} sessionId={findButtonSessionId} actions={props.currentSessionMenuActions} />
+                      : <h1 data-session-header-title className={cn("truncate font-medium text-dls-text", !isElectronRuntime() && !props.primaryTitle && !props.mainContentTitle && "max-lg:hidden", props.mainContentHeaderActionsRef ? "text-base leading-6" : "text-[13px]")}>
+                      {props.primaryTitle
+                        ? props.primaryTitle
+                        : props.mainContentTitle
+                        ? props.mainContentTitle
+                        : showWorkspaceSetupEmptyState
+                        ? t("session.create_or_connect_workspace")
+                        : projects?.active && !props.selectedSessionId ? t("projects.new_chat")
+                        : selectedSessionTitle || t("session.default_title")}
+                    </h1>}
+                    {!props.primaryTitle && !props.mainContentTitle && !showWorkspaceSetupEmptyState ? (
+                      <span
+                        className="hidden min-w-0 shrink-0 items-center gap-1.5 text-[12px] text-dls-secondary lg:flex"
+                        data-session-header-workspace={workspaceName}
+                      >
+                        <span aria-hidden="true">·</span>
+                        <span className="max-w-40 truncate">{projectCrumb}</span>
+                      </span>
+                    ) : null}
+                  </>}
+                </PublicPart>
               </extensions.HeaderTitle>}
+              <SessionHeaderComputerSlot slot="primary" className={cn("titlebar-no-drag", compactHeaderTitle && "-ms-1")} />
               {props.developerMode && !props.mainContentHeaderActionsRef ? (
                 <span className="hidden text-[12px] text-dls-secondary lg:inline">
                   {props.headerStatus}
@@ -1771,46 +1830,59 @@ export function SessionPage(props: SessionPageProps) {
             {props.mainContentHeaderActionsRef ? (
               <div ref={props.mainContentHeaderActionsRef} className="shrink-0 titlebar-no-drag" />
             ) : <div className="flex shrink-0 items-center gap-1.5 text-gray-10 titlebar-no-drag">
+              {parentSideChatsEnabled && canRenderSplitSurface && sidePanes.length > 1 && !props.primarySlot && !hasMainContentTakeover ? (
+                <PublicPart path="session.header.maximize" active={layoutActive} value={{ label: t("session_management.maximize_main_chat"), Icon: PanelRightClose, disabled: sidePanes.some(pane => !canCloseSideChatPane(pane, true)) }}>
+                  {({ label, Icon, disabled }) => <Button variant="ghost" size="icon-sm" aria-label={label} title={label} disabled={disabled} onClick={maximizeMain}>
+                    <Icon size={16} strokeWidth={1.5} />
+                  </Button>}
+                </PublicPart>
+              ) : null}
               <DesktopUpdateButton />
-              {!compactChrome && !props.primarySlot && findButtonSessionId && !hasMainContentTakeover ? (
-                <Tooltip>
-                  <TooltipTrigger
-                    render={
-                      <Button
-                        variant="ghost"
-                        size="icon-sm"
-                        className="hidden rounded-xl text-gray-10 transition-colors hover:bg-muted hover:text-foreground lg:inline-flex"
-                        aria-label="Find in conversation"
-                        onClick={() => useSessionFindStore.getState().openFind({ sessionId: findButtonSessionId })}
-                      >
-                        <TextSearch size={16} />
-                      </Button>
-                    }
-                  />
-                  <TooltipContent>Find in conversation ({isMacPlatform() ? "⌘F" : "Ctrl+F"})</TooltipContent>
-                </Tooltip>
+              {(!parentSideChatsEnabled || !props.currentSessionMenuActions) && !compactChrome && !props.primarySlot && findButtonSessionId && !hasMainContentTakeover ? (
+                <PublicPart path="session.header.find" active={layoutActive} value={{ label: t("session_management.find_in_conversation"), Icon: TextSearch, invoke: () => useSessionFindStore.getState().openFind({ sessionId: findButtonSessionId }) }}>
+                  {({ label, Icon, invoke }) => <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          className="hidden rounded-xl text-gray-10 transition-colors hover:bg-muted hover:text-foreground lg:inline-flex"
+                          aria-label={label}
+                          onClick={invoke}
+                        >
+                          <Icon size={16} />
+                        </Button>
+                      }
+                    />
+                    <TooltipContent>{label === t("session_management.find_in_conversation")
+                      ? t("session_management.find_in_conversation_shortcut", { shortcut: isMacPlatform() ? "⌘F" : "Ctrl+F" })
+                      : `${label} (${isMacPlatform() ? "⌘F" : "Ctrl+F"})`}</TooltipContent>
+                  </Tooltip>}
+                </PublicPart>
               ) : null}
               {!compactChrome && showArchiveButton && currentSessionArchive ? (
-                <Tooltip>
-                  <TooltipTrigger
-                    render={
-                      <Button
-                        variant="ghost"
-                        size="icon-sm"
-                        className="hidden rounded-xl text-gray-10 transition-colors hover:bg-muted hover:text-foreground lg:inline-flex"
-                        aria-label={archiveLabel}
-                        aria-keyshortcuts={isMacPlatform() ? "Meta+Shift+E" : "Control+Shift+E"}
-                        data-session-header-archive={currentSessionArchive.archived ? "archived" : "active"}
-                        onClick={currentSessionArchive.toggle}
-                      >
-                        {currentSessionArchive.archived ? <ArchiveRestore size={16} /> : <Archive size={16} />}
-                      </Button>
-                    }
-                  />
-                  <TooltipContent>{archiveLabel} ({isMacPlatform() ? "⌘⇧E" : "Ctrl+Shift+E"})</TooltipContent>
-                </Tooltip>
+                <PublicPart path="session.header.archive" active={layoutActive} value={{ label: archiveLabel, Icon: currentSessionArchive.archived ? ArchiveRestore : Archive, archived: currentSessionArchive.archived }}>
+                  {({ label, Icon }) => <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          className="hidden rounded-xl text-gray-10 transition-colors hover:bg-muted hover:text-foreground lg:inline-flex"
+                          aria-label={label}
+                          aria-keyshortcuts={isMacPlatform() ? "Meta+Shift+E" : "Control+Shift+E"}
+                          data-session-header-archive={currentSessionArchive.archived ? "archived" : "active"}
+                          onClick={currentSessionArchive.toggle}
+                        >
+                          <Icon size={16} />
+                        </Button>
+                      }
+                    />
+                    <TooltipContent>{label} ({isMacPlatform() ? "⌘⇧E" : "Ctrl+Shift+E"})</TooltipContent>
+                  </Tooltip>}
+                </PublicPart>
               ) : null}
-              {showCloudSignIn && !compactChrome ? (
+              {showCloudSignIn && !nativeSignIn ? (
                 <Button
                   variant="secondary"
                   size="sm"
@@ -1824,37 +1896,50 @@ export function SessionPage(props: SessionPageProps) {
                 </Button>
               ) : null}
               <DropdownMenu>
-                <DropdownMenuTrigger
-                  render={
-                    <Button
-                      variant="ghost"
-                      size="icon-sm"
-                      className="rounded-xl text-gray-10 transition-colors hover:bg-muted hover:text-foreground lg:hidden"
-                      aria-label="More actions"
-                    >
-                      <MoreHorizontal size={18} />
-                    </Button>
-                  }
-                />
+                <PublicPart path="session.navigation.more" active={layoutActive} value={{ label: "More actions", Icon: MoreHorizontal }}>
+                  {({ label, Icon }) => <DropdownMenuTrigger
+                    render={
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        className="rounded-xl text-gray-10 transition-colors hover:bg-muted hover:text-foreground lg:hidden"
+                        aria-label={label}
+                      >
+                        <Icon size={18} />
+                      </Button>
+                    }
+                  />}
+                </PublicPart>
                 <DropdownMenuContent align="end" className="w-56">
-                  {!props.primarySlot && findButtonSessionId && !hasMainContentTakeover ? (
-                    <DropdownMenuItem
-                      onClick={() => useSessionFindStore.getState().openFind({ sessionId: findButtonSessionId })}
-                    >
-                      <TextSearch className="size-4" />
-                      Find in conversation
-                    </DropdownMenuItem>
+                  {showStartSideChat ? (
+                    <PublicPart path="session.navigation.actions.startSideChat" active={layoutActive} value={{ label: t("session_management.start_side_chat"), Icon: Columns2, disabled: Boolean(sideChatCreateDisabledReason) }}>
+                      {({ label, Icon, disabled }) => <DropdownMenuItem disabled={disabled} title={sideChatCreateDisabledReason} onClick={startSideChat}>
+                        <Icon size={16} strokeWidth={1.5} />{label}
+                      </DropdownMenuItem>}
+                    </PublicPart>
                   ) : null}
-                  {showArchiveButton && currentSessionArchive ? (
-                    <DropdownMenuItem onClick={currentSessionArchive.toggle}>
-                      {currentSessionArchive.archived ? <ArchiveRestore className="size-4" /> : <Archive className="size-4" />}
-                      {archiveLabel}
-                    </DropdownMenuItem>
+                  {(!parentSideChatsEnabled || !props.currentSessionMenuActions) && !props.primarySlot && findButtonSessionId && !hasMainContentTakeover ? (
+                    <PublicPart path="session.navigation.actions.find" active={layoutActive} value={{ label: t("session_management.find_in_conversation"), Icon: TextSearch, invoke: () => useSessionFindStore.getState().openFind({ sessionId: findButtonSessionId }) }}>
+                      {({ label, Icon, invoke }) => <DropdownMenuItem onClick={invoke}>
+                        <Icon className="size-4" />
+                        {label}
+                      </DropdownMenuItem>}
+                    </PublicPart>
                   ) : null}
-                  <DropdownMenuItem onClick={openArtifactRailPane}>
-                    <FileText className="size-4" />
-                    Files{artifactTargetCount > 0 ? ` (${artifactTargetCount})` : ""}
-                  </DropdownMenuItem>
+                  {(!parentSideChatsEnabled || !props.currentSessionMenuActions) && showArchiveButton && currentSessionArchive ? (
+                    <PublicPart path="session.navigation.actions.archive" active={layoutActive} value={{ label: archiveLabel, Icon: currentSessionArchive.archived ? ArchiveRestore : Archive, archived: currentSessionArchive.archived }}>
+                      {({ label, Icon }) => <DropdownMenuItem onClick={currentSessionArchive.toggle}>
+                        <Icon className="size-4" />
+                        {label}
+                      </DropdownMenuItem>}
+                    </PublicPart>
+                  ) : null}
+                  <PublicPart path="session.navigation.actions.files" active={layoutActive} value={{ label: "Files", Icon: FileText, count: artifactTargetCount, invoke: openArtifactRailPane }}>
+                    {({ label, Icon, count, invoke }) => <DropdownMenuItem onClick={invoke}>
+                      <Icon className="size-4" />
+                      {label}{count > 0 ? ` (${count})` : ""}
+                    </DropdownMenuItem>}
+                  </PublicPart>
                   {showCloudSignIn ? (
                     <DropdownMenuItem onClick={openCloudSignIn}>
                       <Cloud className="size-4" />
@@ -1865,38 +1950,108 @@ export function SessionPage(props: SessionPageProps) {
               </DropdownMenu>
               {!isElectronRuntime() && props.openworkServerClient ? <CloudComputerControl client={props.openworkServerClient} /> : null}
               {computerUse && props.selectedSessionId ? <ComputerControl key={props.selectedSessionId} sessionId={props.selectedSessionId} /> : null}
+              {startSideChatButton}
               {flatPanes && sidePanelOpen ? null : (
-              <Tooltip>
-                <TooltipTrigger
-                  render={
-                    <Button
-                      variant="ghost"
-                      size="icon-sm"
-                      className={cn(
-                        "hidden rounded-xl text-gray-10 transition-colors hover:bg-muted hover:text-foreground lg:inline-flex",
-                        sidePanelOpen && "bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary",
-                      )}
-                      aria-label={sidePanelOpen ? "Close side panel" : "Open side panel"}
-                      aria-pressed={sidePanelOpen}
-                      onClick={() => {
-                        if (sidePanelOpen) {
-                          closeRightPane();
-                        } else {
-                          openGeneralSidePanel();
-                        }
-                      }}
-                    >
-                      <PanelRight size={16} />
-                    </Button>
-                  }
-                />
-                <TooltipContent>{sidePanelOpen ? "Close side panel" : "Open side panel"}</TooltipContent>
-              </Tooltip>
+                <PublicPart path="session.header.panel" active={layoutActive} value={{ label: sidePanelOpen ? "Close side panel" : "Open side panel", Icon: PanelRight, pressed: sidePanelOpen, invoke: sidePanelOpen ? closeRightPane : openGeneralSidePanel }}>
+                  {({ label, Icon, invoke }) => <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          className={cn(
+                            "hidden rounded-xl text-gray-10 transition-colors hover:bg-muted hover:text-foreground lg:inline-flex",
+                            sidePanelOpen && "bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary",
+                          )}
+                          aria-label={label}
+                          aria-pressed={sidePanelOpen}
+                          onClick={invoke}
+                        >
+                          <Icon size={16} />
+                        </Button>
+                      }
+                    />
+                    <TooltipContent>{label}</TooltipContent>
+                  </Tooltip>}
+                </PublicPart>
               )}
             </div>}
-          </header>;
+          </header>}
+        </PublicPart>
+  );
+
+  const sidebarStatus = useLatestHandlers({
+    clientConnected: props.clientConnected,
+    openworkServerStatus: props.openworkServerStatus,
+    developerMode: props.developerMode,
+    showConnectionStatus: Boolean(props.selectedWorkspaceId),
+    providerConnectedIds: props.providerConnectedIds,
+    mcpConnectedCount: props.mcpConnectedCount,
+    showSettingsButton: props.statusBar?.showSettingsButton,
+    reloadBusy: props.statusBar?.reloadBusy,
+    reloadError: props.statusBar?.reloadError,
+    openWorkConnectState: props.statusBar?.openWorkConnectState,
+    onOpenDiagnostics: props.statusBar?.onOpenDiagnostics,
+    onSendFeedback: props.onSendFeedback,
+    directSignIn: nativeSignIn,
+  });
+
+  const extensionPanel = (
+    <extensions.Panel
+      compact={isMobile}
+      framed={props.primarySurface !== "flat"}
+      titlebar={flatPanes}
+      sessionId={props.primaryTitle || props.mainContentTitle ? null : props.selectedSessionId}
+    />
+  );
+
+  const rail = showRail ? (
+    <aside className={cn("w-10 shrink-0 flex-col items-center gap-1 px-1 py-2 text-muted-foreground mac:titlebar-no-drag", props.developerMode ? "flex" : "hidden", props.primarySurface !== "flat" && "lg:flex")}>
+      {!compactChrome ? <>
+        {isElectronRuntime() && browserPresentation.enabled ? <BrowserRailButton controller={browserPresentation} /> : isElectronRuntime() ? (
+          <PublicPart path="session.frame.rail.browser" active={layoutActive} value={{ label: "Browser", Icon: Globe, pressed: browserRailActive }}>
+            {({ label, Icon }) => <Button
+              variant="ghost"
+              size="icon-sm"
+              className={cn(
+                "rounded-xl transition-colors hover:bg-muted hover:text-foreground",
+                browserRailActive && "bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary",
+              )}
+              onClick={openBrowserRailPane}
+              title={label}
+              aria-label={label}
+              aria-pressed={browserRailActive}
+            >
+              <Icon size={15} />
+            </Button>}
+          </PublicPart>
+        ) : null}
+        {hasArtifactTargets ? <PublicPart path="session.frame.rail.files" active={layoutActive} value={{ label: "Files", Icon: FileText, pressed: filesRailActive, count: artifactTargetCount }}>
+          {({ label, Icon }) => <Button
+            variant="ghost"
+            size="icon-sm"
+            className={cn(
+              "rounded-xl transition-colors hover:bg-muted hover:text-foreground",
+              filesRailActive && "bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary",
+            )}
+            onClick={filesRailActive ? closeRightPane : openArtifactRailPane}
+            title={`${label} (${artifactTargetCount})`}
+            aria-label={`${label} (${artifactTargetCount})`}
+            aria-pressed={filesRailActive}
+          >
+            <Icon size={15} />
+            <span className="absolute right-0 top-0 flex min-w-3.5 translate-x-1 -translate-y-1 items-center justify-center rounded-full bg-primary px-1 text-[9px] font-semibold leading-3 text-primary-foreground">
+              {artifactTargetCount > 9 ? "9+" : artifactTargetCount}
+            </span>
+          </Button>}
+        </PublicPart> : null}
+      </> : null}
+      <DebugRailSlot />
+    </aside>
+  ) : null;
 
   return (
+    <ComputerHeaderProvider slot="primary" connection={props.clientConnected ? "connected" : "disconnected"}>
     <SessionReferenceProvider
       inventories={props.sessionReferenceInventories ?? EMPTY_SESSION_REFERENCE_INVENTORIES}
       isReferenceCurrent={props.isSessionReferenceCurrent}
@@ -1915,14 +2070,34 @@ export function SessionPage(props: SessionPageProps) {
         )}
         style={sidebarProviderStyle}
       >
-        <AppSidebar
+        <AppFrame section="workspace" active={layoutActive} navigation={<AppSidebar
+          projects={projects}
+          groupedRuns={scheduled === "grouped" ? desktopRuns : undefined}
+          hiddenRuns={scheduled === "hidden" ? desktopRuns : classicHiddenRuns}
+          onNewChat={props.sidebar.onNewChat}
+          onConnectFolder={props.sidebar.onConnectFolder}
           sessionNumberShortcuts={props.sessionNumberShortcuts}
+          parentSideChatIndex={props.parentSideChatIndex}
+          hiddenSessionIds={hiddenSidebarSessionIds}
+          openSideChatPanes={openSideChatPanes}
+          focusedSideChatPane={focusedSideChatPane}
+          sideChatStatusById={props.sideChatStatusById}
+          onOpenSideChat={openSidebarSideChat}
+          onOpenSideChatAsMain={expandSideChat}
+          sideChatCreateDisabledReason={sideChatCreateDisabledReason}
+          onPromoteSideChat={props.onPromoteSideChat}
+          onReturnSideChatToParent={props.onReturnSideChatToParent}
+          onCloseSidePane={parentSideChatsEnabled ? closeSplitPane : undefined}
           workspaceSessionGroups={sidebarSessionGroups}
+          chatHistoryStatus={props.sidebar.chatHistoryStatus}
+          chatHistoryPreview={props.sidebar.chatHistoryPreview}
+          onRetryChatHistory={props.sidebar.onRetryChatHistory}
           selectedWorkspaceId={props.sidebar.selectedWorkspaceId}
           developerMode={props.sidebar.developerMode}
           selectedSessionId={props.sidebar.selectedSessionId}
           showSessionActions={Boolean(props.onRenameSession || props.onDeleteSession || props.onArchiveSession)}
           sessionStatusById={props.sidebar.sessionStatusById}
+          sideChatErrorParentIds={props.sidebar.sideChatErrorParentIds}
           sessionAttentionLabelById={props.sidebar.sessionAttentionLabelById}
           sessionAttentionSourceById={props.sidebar.sessionAttentionSourceById}
           sessionAttentionKindById={props.sidebar.sessionAttentionKindById}
@@ -1947,26 +2122,24 @@ export function SessionPage(props: SessionPageProps) {
           onOpenCreateGroupModal={openCreateGroupModal}
           onOpenRenameWorkspace={props.sidebar.onOpenRenameWorkspace}
           onRevealWorkspace={props.sidebar.onRevealWorkspace}
+          onOpenProjectSettings={props.sidebar.onOpenProjectSettings}
           onForgetWorkspace={props.sidebar.onForgetWorkspace}
           onOpenCreateWorkspace={props.sidebar.onOpenCreateWorkspace}
           onOpenSessionSearch={props.sidebar.onOpenSessionSearch}
           automationsActive={props.sidebar.automationsActive}
           automationsNeedAttention={props.sidebar.automationsNeedAttention}
+          automationNotice={props.sidebar.automationNotice}
           onOpenAutomations={props.sidebar.onOpenAutomations}
           dashboardActive={props.sidebar.dashboardActive}
           dashboardLabel={props.sidebar.dashboardLabel}
           onOpenDashboard={props.sidebar.onOpenDashboard}
-          conversationHistory={{
-            canGoBack: canGoBackInConversationHistory,
-            canGoForward: canGoForwardInConversationHistory,
-            onNavigate: navigateConversationHistory,
-          }}
           onReorderWorkspaces={props.sidebar.onReorderWorkspaces}
           onStartResize={startLeftSidebarResize}
           onOpenAccountSettings={props.onOpenSettings}
           onOpenExtensions={props.onOpenExtensions}
           mobileChatActions={sidebarOnlyChrome ? (
             <MobileChatActions
+              layoutActive={layoutActive}
               onFind={findButtonSessionId ? () => useSessionFindStore.getState().openFind({ sessionId: findButtonSessionId }) : undefined}
               onFiles={openArtifactRailPane}
               fileCount={artifactTargetCount}
@@ -1975,22 +2148,8 @@ export function SessionPage(props: SessionPageProps) {
             />
           ) : undefined}
           extensionsActive={props.extensionsActive}
-          status={{
-            clientConnected: props.clientConnected,
-            openworkServerStatus: props.openworkServerStatus,
-            developerMode: props.developerMode,
-            showConnectionStatus: Boolean(props.selectedWorkspaceId),
-            providerConnectedIds: props.providerConnectedIds,
-            mcpConnectedCount: props.mcpConnectedCount,
-            showSettingsButton: props.statusBar?.showSettingsButton,
-            reloadBusy: props.statusBar?.reloadBusy,
-            reloadError: props.statusBar?.reloadError,
-            openWorkConnectState: props.statusBar?.openWorkConnectState,
-            onOpenDiagnostics: props.statusBar?.onOpenDiagnostics,
-            onSendFeedback: props.onSendFeedback,
-            directSignIn: compactChrome,
-          }}
-        />
+          status={sidebarStatus}
+        />}>
         <SidebarInset
           className="min-h-0 min-w-0 overflow-hidden bg-sidebar mac:bg-transparent"
         >
@@ -1998,7 +2157,15 @@ export function SessionPage(props: SessionPageProps) {
           <FloatingSlotProvider>
           {flatPanes ? null : sessionHeader}
 
-          <div className={cn("flex min-h-0 flex-1 max-lg:p-0", props.primarySurface !== "flat" && "lg:pb-2 lg:pl-2", props.primarySurface !== "flat" && compactChrome && !props.developerMode && "lg:pr-2")}>
+          <div className={cn("flex min-h-0 flex-1 max-lg:p-0", props.primarySurface !== "flat" && "lg:pb-2 lg:pl-2", props.primarySurface !== "flat" && !showRail && "lg:pr-2")}>
+          <SessionFrame
+            active={layoutActive}
+            narrow={isMobile}
+            split={canRenderSplitSurface}
+            panelOpen={sidePanelOpen}
+            extensions={extensionPanel}
+            rail={rail}
+          >
           <ResizablePanelGroup
             orientation="horizontal"
             elementRef={panelGroupRef}
@@ -2013,6 +2180,7 @@ export function SessionPage(props: SessionPageProps) {
           {showNarrowPaneSwitcher ? (
             <NarrowPaneSwitcher
               activePane={narrowPane}
+              layoutActive={layoutActive}
               options={narrowPaneOptions}
               navigationRef={narrowPaneNavigationRef}
               onSelect={selectNarrowPane}
@@ -2067,31 +2235,33 @@ export function SessionPage(props: SessionPageProps) {
               ) : null}
               {hasMainContentTakeover ? props.mainContentTakeover : null}
               {showStartupSkeleton ? (
-                <div className="px-6 py-14" role="status" aria-live="polite" data-testid="session-startup-skeleton">
-                  <div className="mx-auto max-w-2xl space-y-6">
-                    <div className="space-y-2">
-                      <div className="h-4 w-32 animate-pulse rounded-full bg-dls-hover/80" />
-                      <div className="h-3 w-64 animate-pulse rounded-full bg-dls-hover/60" />
-                    </div>
-                    <div className="space-y-3">
-                      {STARTUP_SKELETON_ROWS.map((row) => (
-                        <div key={row.id} className="rounded-2xl border border-dls-border bg-dls-hover/40 p-4">
-                          <div
-                            className="mb-3 h-3 animate-pulse rounded-full bg-dls-hover/80"
-                            style={{ width: row.titleWidth }}
-                          />
-                          <div className="space-y-2">
-                            <div className="h-2.5 animate-pulse rounded-full bg-dls-hover/70" />
+                <PublicPart path="session.fallback.startup" active={layoutActive} value={{}}>
+                  <div className="px-6 py-14" role="status" aria-live="polite" data-testid="session-startup-skeleton">
+                    <div className="mx-auto max-w-2xl space-y-6">
+                      <div className="space-y-2">
+                        <div className="h-4 w-32 animate-pulse rounded-full bg-dls-hover/80" />
+                        <div className="h-3 w-64 animate-pulse rounded-full bg-dls-hover/60" />
+                      </div>
+                      <div className="space-y-3">
+                        {STARTUP_SKELETON_ROWS.map((row) => (
+                          <div key={row.id} className="rounded-2xl border border-dls-border bg-dls-hover/40 p-4">
                             <div
-                              className="h-2.5 animate-pulse rounded-full bg-dls-hover/60"
-                              style={{ width: row.bodyWidth }}
+                              className="mb-3 h-3 animate-pulse rounded-full bg-dls-hover/80"
+                              style={{ width: row.titleWidth }}
                             />
+                            <div className="space-y-2">
+                              <div className="h-2.5 animate-pulse rounded-full bg-dls-hover/70" />
+                              <div
+                                className="h-2.5 animate-pulse rounded-full bg-dls-hover/60"
+                                style={{ width: row.bodyWidth }}
+                              />
+                            </div>
                           </div>
-                        </div>
-                      ))}
+                        ))}
+                      </div>
                     </div>
                   </div>
-                </div>
+                </PublicPart>
               ) : null}
 
               {!hasMainContentTakeover && showDelayedSessionLoadingState ? (
@@ -2102,9 +2272,11 @@ export function SessionPage(props: SessionPageProps) {
                     aria-live="polite"
                   >
                     <OwDotTicker size="md" />
-                    <div className="text-[12px] leading-5 text-dls-secondary">
-                      {t("session.loading_detail")}
-                    </div>
+                    <PublicPart path="session.fallback.loading" active={layoutActive} value={{ label: t("session.loading_detail"), delayed: true }}>
+                      {({ label }) => <div className="text-[12px] leading-5 text-dls-secondary">
+                        {label}
+                      </div>}
+                    </PublicPart>
                   </div>
                 </div>
               ) : null}
@@ -2116,6 +2288,7 @@ export function SessionPage(props: SessionPageProps) {
                       props.surface.draftScope, reactSessionBaseUrl, props.runtimeWorkspaceId,
                     ]) : null}
                     primaryVisible={!isMobile || narrowPane === "chat"}
+                    preserveReplacementLayout={parentSideChatsEnabled}
                     sidePaneIds={canRenderSplitSurface ? visibleSidePanes.map(sideChatPanelId) : []}
                   >
                     {!isMobile || narrowPane === "chat" ? (
@@ -2130,9 +2303,10 @@ export function SessionPage(props: SessionPageProps) {
                         onFocusCapture={() => focusWorkbenchPane("primary")}
                       >
                       <div className="flex h-full min-h-0 flex-col">
-                        {canRenderSplitSurface && workbenchPrimary ? (
+                        {!parentSideChatsEnabled && canRenderSplitSurface && workbenchPrimary ? (
                           <WorkbenchPaneHeader
                             pane="primary"
+                            layoutActive={layoutActive}
                             session={workbenchPrimary}
                             workspaceTitle={workbenchPrimary.workspaceTitle ?? workspaceName}
                             showWorkspace={crossWorkspaceSplit}
@@ -2143,11 +2317,23 @@ export function SessionPage(props: SessionPageProps) {
                         ) : null}
                         <div className="min-h-0 flex-1" ref={setPrimaryChatElement}>
                           {props.onStartSideChatWithQuote ? (
-                            <SelectionSideChat scope={primaryChatElement} onStart={props.onStartSideChatWithQuote} />
+                            <SelectionSideChat
+                              key={props.selectedSessionId}
+                              scope={primaryChatElement}
+                              onStart={props.onStartSideChatWithQuote}
+                              onAdd={currentSessionArchive?.archived ? undefined : (text) => {
+                                const id = props.selectedSessionId;
+                                if (!id) return;
+                                const composer = useComposerStateStore.getState();
+                                composer.setDraft(id, appendQuoteToDraft(getComposerDraft(composer, id), text));
+                                focusPaneComposerSoon("primary");
+                              }}
+                            />
                           ) : null}
                           <SessionSurface
                             {...props.surface!}
-                            client={props.openworkServerClient!}
+                            computerFiles={fileService}
+                            client={props.openworkServerClient}
                             sandboxBackend={props.selectedWorkspaceDisplay.sandboxBackend}
                             environmentClient={props.environmentClient}
                             workspaceId={props.runtimeWorkspaceId!}
@@ -2168,6 +2354,7 @@ export function SessionPage(props: SessionPageProps) {
                             respondQuestion={props.respondQuestion}
                             safeStringify={props.safeStringify}
                             onOpenTarget={props.surface?.onOpenTarget ?? openTarget}
+                            onMarkdownDelivery={officeVisualReview && !sidePanelOpen && !splitSession ? presentMarkdownDelivery : undefined}
                             sessionTitle={sessionTitleForId(props.sidebar.workspaceSessionGroups, props.selectedSessionId!, props.selectedWorkspaceId!)}
                             parentSessionTitle={parentSessionLink?.title}
                             onReturnToParent={parentSessionLink ? returnFromChild : undefined}
@@ -2184,42 +2371,58 @@ export function SessionPage(props: SessionPageProps) {
               ) : null}
 
               {!props.primarySlot && !hasMainContentTakeover && !showDelayedSessionLoadingState && !canRenderReactSurface && !showStartupSkeleton ? (
-                <div className={`mx-auto max-w-[800px] px-6 max-lg:h-full max-lg:min-h-0 max-lg:w-full max-lg:px-0 max-lg:pt-0 ${showWorkspaceSetupEmptyState ? "pt-20" : "pt-10"}`}>
+                <div className={cn("mx-auto max-w-[800px] px-6 max-lg:h-full max-lg:min-h-0 max-lg:w-full max-lg:px-0 max-lg:pt-0", showWorkspaceSetupEmptyState ? "pt-20" : "pt-10", projectPage && "lg:h-full lg:overflow-y-auto")}>
                   {props.notFoundMessage ? (
                     <div className="px-6 py-16 text-center">
                       <div className="mx-auto max-w-md rounded-2xl border border-dls-border bg-dls-card px-5 py-6 shadow-[var(--dls-card-shadow)]">
-                        <h3 className="text-base font-medium text-dls-text">Workspace or session not found</h3>
+                        <PublicPart path="session.fallback.notFound" active={!hasMainContentTakeover} value={{ label: "Workspace or session not found" }}>
+                          {({ label }) => <h3 className="text-base font-medium text-dls-text">{label}</h3>}
+                        </PublicPart>
                         <p className="mt-2 text-sm leading-6 text-dls-secondary">{props.notFoundMessage}</p>
                       </div>
                     </div>
                   ) : showWorkspaceSetupEmptyState ? (
                     <SessionEmptyHero
+                      key={props.newTaskComposer?.draftOwnerKey}
+                      onLibraryStart={props.onLibraryStart}
+                      connectedAppSuggestions={props.connectedAppSuggestions}
                       providerCount={providerCount}
                       busy={props.chatFirstBusy}
                       onRunTask={(prompt, attachments, handoff) => props.onChatFirstTask?.(prompt, attachments, handoff)}
                       onOpenProviderAuth={props.onOpenProviderAuth}
                       composer={props.newTaskComposer}
+                      onOpenCloudChat={props.onOpenCloudChat}
                     />
                   ) : showSelectedWorkspaceError ? (
                     <div className="px-6 py-16">
-                      <TaskRecovery title={selectedWorkspaceErrorTitle}
-                        technicalDetails={selectedWorkspaceErrorMessage}
-                        onRetry={() => void Promise.resolve(props.sidebar.onRetryWorkspace(props.selectedWorkspaceId))} />
+                      <PublicPart path="session.fallback.workspaceError" active={!hasMainContentTakeover} value={{}}>
+                        <TaskRecovery title={selectedWorkspaceErrorTitle}
+                          technicalDetails={selectedWorkspaceErrorMessage}
+                          onRetry={() => void Promise.resolve(props.sidebar.onRetryWorkspace(props.selectedWorkspaceId))} />
+                      </PublicPart>
                     </div>
                   ) : props.selectedSessionId ? (
-                    <div className="px-6 py-16 text-center text-sm text-dls-secondary">
-                      {t("session.loading_detail")}
-                    </div>
+                    <PublicPart path="session.fallback.loading" active={layoutActive} value={{ label: t("session.loading_detail"), delayed: false }}>
+                      {({ label }) => <div className="px-6 py-16 text-center text-sm text-dls-secondary">
+                        {label}
+                      </div>}
+                    </PublicPart>
                   ) : (
-                    <div className="flex flex-1 items-center justify-center py-16 max-lg:h-full max-lg:min-h-0 max-lg:py-0">
+                    <div ref={props.startupComposerRef} className={cn("flex flex-1 items-center justify-center max-lg:h-full max-lg:min-h-0", projectPage ? "lg:pt-2 lg:pb-8" : "lg:pt-[max(2rem,16dvh)] lg:pb-16")}>
                       <SessionEmptyHero
+                        busy={Boolean(props.startupComposerRef)}
+                        onLibraryStart={props.onLibraryStart}
+                        connectedAppSuggestions={props.connectedAppSuggestions}
                         key={props.newTaskComposer?.draftOwnerKey}
+                        project={projectPage && { ...projectPage, restore: props.onArchiveSession && !props.archiveDisabledReason
+                          ? (id) => { void props.onArchiveSession?.(id, false, props.selectedWorkspaceId); } : undefined }}
                         providerCount={providerCount}
                         onRunTask={(prompt, attachments, handoff) =>
                           props.sidebar.onCreateTaskWithPrompt?.(props.selectedWorkspaceId, prompt, attachments, handoff)
                         }
                         onOpenProviderAuth={props.onOpenProviderAuth}
                         composer={props.newTaskComposer}
+                        onOpenCloudChat={props.onOpenCloudChat}
                       />
                     </div>
                   )}
@@ -2265,52 +2468,7 @@ export function SessionPage(props: SessionPageProps) {
               </>
             ) : null}
           </ResizablePanelGroup>
-          <extensions.Panel
-            compact={isMobile}
-            framed={props.primarySurface !== "flat"}
-            titlebar={flatPanes}
-            sessionId={props.primaryTitle || props.mainContentTitle ? null : props.selectedSessionId}
-          />
-          {!compactChrome || props.developerMode ? <aside className={cn("w-10 shrink-0 flex-col items-center gap-1 px-1 py-2 text-muted-foreground mac:titlebar-no-drag", props.developerMode ? "flex" : "hidden", props.primarySurface !== "flat" && "lg:flex")}>
-            {!compactChrome ? <>
-            {isElectronRuntime() && browserPresentation.enabled ? <BrowserRailButton controller={browserPresentation} /> : isElectronRuntime() ? (
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                className={cn(
-                  "rounded-xl transition-colors hover:bg-muted hover:text-foreground",
-                  browserRailActive && "bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary",
-                )}
-                onClick={openBrowserRailPane}
-                title="Browser"
-                aria-label="Browser"
-                aria-pressed={browserRailActive}
-              >
-                <Globe size={15} />
-              </Button>
-            ) : null}
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              className={cn(
-                "rounded-xl transition-colors hover:bg-muted hover:text-foreground",
-                filesRailActive && "bg-primary/10 text-primary hover:bg-primary/15 hover:text-primary",
-              )}
-              onClick={filesRailActive ? closeRightPane : openArtifactRailPane}
-              title={`Files (${artifactTargetCount})`}
-              aria-label={`Files (${artifactTargetCount})`}
-              aria-pressed={filesRailActive}
-            >
-              <FileText size={15} />
-              {artifactTargetCount > 0 ? (
-                <span className="absolute right-0 top-0 flex min-w-3.5 translate-x-1 -translate-y-1 items-center justify-center rounded-full bg-primary px-1 text-[9px] font-semibold leading-3 text-primary-foreground">
-                  {artifactTargetCount > 9 ? "9+" : artifactTargetCount}
-                </span>
-              ) : null}
-            </Button>
-            </> : null}
-            <DebugRailSlot />
-          </aside> : null}
+          </SessionFrame>
           </div>
           <BrowserPresentationSurfaces sessionId={sidePanelSessionKey} controller={browserPresentation} />
           {props.developerMode && !canRenderReactSurface ? <SessionDebugPanel
@@ -2321,6 +2479,7 @@ export function SessionPage(props: SessionPageProps) {
           </FloatingSlotProvider>
           </DebugRailProvider>
         </SidebarInset>
+        </AppFrame>
       </SidebarProvider>
 
       {props.providerAuthModal ? <ProviderAuthModal {...props.providerAuthModal} /> : null}
@@ -2339,7 +2498,17 @@ export function SessionPage(props: SessionPageProps) {
         />
       ) : null}
 
-      {props.onDeleteSession ? (
+      {props.onDeleteSession && deleteBlockedBySideChats && deleteOpen ? (
+        <ConfirmModal open title={t("session_management.delete_parent_with_side_chats_title", { title: sessionActionTitle })}
+          message={t("session_management.delete_parent_with_side_chats")}
+          confirmLabel={t("session_management.archive_instead")} cancelLabel={t("common.cancel")}
+          confirmDisabled={!props.onArchiveSession || Boolean(props.archiveDisabledReason)}
+          onConfirm={() => {
+            if (!sessionActionTarget || !props.onArchiveSession || props.archiveDisabledReason) return;
+            setDeleteOpen(false);
+            void props.onArchiveSession(sessionActionTarget.sessionId, true, sessionActionTarget.workspaceId);
+          }} onCancel={() => setDeleteOpen(false)} />
+      ) : props.onDeleteSession ? (
         <ConfirmModal
           open={deleteOpen}
           title={t("session.delete_session_title")}
@@ -2360,34 +2529,17 @@ export function SessionPage(props: SessionPageProps) {
 
       <Dialog open={createGroupOpen} onOpenChange={(open) => { if (!open) setCreateGroupOpen(false); }}>
         <DialogContent className="sm:max-w-lg">
-          <DialogHeader>
-            <DialogTitle>{t("session_management.new_group")}</DialogTitle>
-          </DialogHeader>
-          <Input
-            type="text"
-            value={createGroupLabel}
-            onChange={(e) => setCreateGroupLabel(e.currentTarget.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && createGroupLabel.trim()) {
-                if (createGroupWorkspaceId) useSessionManagementStore.getState().createGroup(createGroupWorkspaceId, createGroupLabel.trim());
-                setCreateGroupOpen(false);
-              }
-            }}
-            placeholder={t("session_management.new_group_prompt")}
-          />
-          <DialogFooter>
-            <DialogClose render={<Button variant="outline" type="button" />}>{t("common.cancel")}</DialogClose>
-            <Button
-              type="button"
-              disabled={!createGroupLabel.trim()}
-              onClick={() => {
-                if (createGroupWorkspaceId) useSessionManagementStore.getState().createGroup(createGroupWorkspaceId, createGroupLabel.trim());
+          <PublicPart path="projects.group.create" value={{ kind: groupKind }}>
+            <GroupCreationContent
+              kind={groupKind}
+              name={createGroupLabel}
+              onChange={setCreateGroupLabel}
+              onSave={(name) => {
+                if (createGroupWorkspaceId) useSessionManagementStore.getState().createGroup(createGroupWorkspaceId, name);
                 setCreateGroupOpen(false);
               }}
-            >
-              {t("common.save")}
-            </Button>
-          </DialogFooter>
+            />
+          </PublicPart>
         </DialogContent>
       </Dialog>
 
@@ -2395,5 +2547,6 @@ export function SessionPage(props: SessionPageProps) {
     </div>
     </PanelSessionProvider>
     </SessionReferenceProvider>
+    </ComputerHeaderProvider>
   );
 }

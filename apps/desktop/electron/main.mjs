@@ -1,8 +1,8 @@
 import { processBlankSlateProfile, resolveBlankSlateLaunch } from "./blank-slate-profile.mjs";
-import { DESKTOP_POLICY_ENFORCEMENT_ENABLED } from "@openwork/types/den/desktop-policies-runtime";
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
-import { createDesktopAnalytics, postAnalyticsBatch } from "./desktop-analytics.mjs";
+import { randomUUID } from "node:crypto";
+import { createResourceMonitor } from "./resource-monitor.mjs";
+import { createDesktopAnalytics, postAnalyticsBatch, registerDesktopAnalyticsIpc } from "./desktop-analytics.mjs";
 import { createServer } from "node:http";
 import { existsSync, lstatSync, readFileSync, writeFileSync } from "node:fs";
 import {
@@ -20,7 +20,7 @@ import {
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { globalOpencodeConfigDir, workspaceOpencodeConfigCandidates } from "@openwork/paths";
 
 import { configureFakeMediaForTests, installMediaPermissionHandlers } from "./media-permissions.mjs";
@@ -40,6 +40,7 @@ import { createPrivateTextFilter } from "./private-text-filter.mjs";
 import { createApplicationMenu } from "./app-menu.mjs";
 import { createNativeContextMenus } from "./context-menu.mjs";
 import { createNativeDictation, createSpeechDictation } from "./native-dictation.mjs";
+import { applicationAudio } from "./application-audio.mjs";
 import { applyBrandAppName } from "./brand-app-name.mjs";
 import { createBrowserPanel } from "./browser-panel.mjs";
 import { deferBrowserStop } from "@openwork/computer-use/browser-navigation";
@@ -49,7 +50,7 @@ import { runValueCommand } from "@openwork/computer-use/value-command";
 import { createPrivateValueUse } from "@openwork/computer-use/private-value-use";
 import { createComputerAgentPermissions } from "./computer-agent-permissions.mjs";
 import { createBrowserUploadGrantStore, createBrowserUploadPermissions } from "./browser-upload-permissions.mjs";
-import { createPrivateValues, createPrivateValueSourceStore, createPrivateValueSwitchStore, privateValueEventReport, privateValueReport } from "./private-values.mjs";
+import { createPrivateValues, createPrivateValueSwitchStore, privateValueEventReport, privateValueReport } from "./private-values.mjs";
 import { createPrivateValueStandingStore } from "./private-value-standing.mjs";
 import { installComputerHelper } from "./computer-helper-install.mjs";
 import { createLocalComputerAdapter } from "./computer-local.mjs";
@@ -77,19 +78,28 @@ import { resolveConnectLinkPublicKeys } from "./connect-link-keys.mjs";
 import { openExternalUrl } from "./open-external.mjs";
 import { chatOutputFolder, listChatOutputFiles, openChatWorkspaceFile, opensFromChatOutput, readChatOutputImage, resolveChatFilePath, resolveWorkspaceFileLaunch } from "./workspace-file-access.mjs";
 import { createOpenWithApplications, installedApplicationCommand } from "./open-with-applications.mjs";
+import { discoverOpenWithApplications } from "./open-with-discovery.mjs";
+import { createMacAppIconResolver } from "./open-with-app-icons.mjs";
 const openWithApplications = createOpenWithApplications();
+const resolveMacAppIcons = createMacAppIconResolver();
 import { resolveAppIdentifier, resolveUserDataPath } from "./dev-profile.mjs";
 import { fetchAgentContextDiagnosticsResponse } from "./agent-context-diagnostics-fetch.mjs";
 import { fetchFiniteDesktopHttp } from "./finite-http-fetch.mjs";
+import { createDesktopStreamFetch, DESKTOP_STREAM_FETCH_CHANNEL } from "./stream-http-fetch.mjs";
+import { createDesktopBootstrapSetter } from "./desktop-bootstrap-ipc.mjs";
+import { ACTIVATION_CONFIRM_UNAVAILABLE_MESSAGE, createEnterpriseActivationConfirm } from "./enterprise-activation-confirm.mjs";
+import { createEnterpriseActivationConfirmWindow } from "./enterprise-activation-confirm-window.mjs";
 import { createDesktopTransferRegistry } from "./binary-transfer.mjs";
 import {
   createLinuxDesktopIntegration,
 } from "./linux-desktop-integration.mjs";
-import { automationRunnerDisabledReason, createComputerDescriber, createDesktopAutomationRunner, normalizeRunnerBaseUrl } from "./automation-runner.mjs";
+import { automationRunnerDisabledReason, COMPUTER_DISCONNECTED_ERROR, createComputerDescriber, createDesktopAutomationRunner, normalizeRunnerBaseUrl } from "./automation-runner.mjs";
+import { createComputerTerminalHost, loadComputerTerminalHost, registerComputerTerminalIpc } from "./computer-terminal-host.mjs";
 import { createComputerRequestAnswers } from "./session-runner-computer-requests.mjs";
 import { applyDesktopEngineForcePolicy } from "./engine-force-policy.mjs";
 import {
   desktopActivationRequired,
+  enterpriseActivationComplete,
   enterprisePreactivationCommandAllowed,
   resolveDesktopDistribution,
 } from "./desktop-distribution.mjs";
@@ -110,6 +120,7 @@ import { createDesktopFreeSigner } from "./desktop-free-signer.mjs";
 import { readComputersMachineKey } from "./desktop-machine-id.mjs";
 import { applyDesktopFreeBuildSettings, loadDesktopFreeReleaseKey } from "./desktop-free-release.mjs";
 import {
+  captureResourcePressure,
   captureStartupException,
   clearOpenworkSentrySession,
   initOpenworkSentry,
@@ -124,14 +135,17 @@ import {
 import { createQuitSequencer } from "./quit-sequence.mjs";
 import { createKeepAwake } from "./keep-awake.mjs";
 import {
+  SURFACE_POPOUT_NAME,
   attachComputerPopoutWindow,
   attachFloatingViewWindow,
+  BROWSER_POPOUT_NAME,
   COMPUTER_POPOUT_NAME,
   computerPopoutWindowOptions,
   floatingViewWindowOptions,
 } from "./floating-view-window.mjs";
 import { createStartupLog, startupPhase, withStartupPhase } from "./startup-log.mjs";
 import { createWindowStateStore } from "./window-state.mjs";
+import { trackWindowInView } from "./window-in-view.mjs";
 
 // Startup milestones (epoch ms) for the renderer's one-per-launch startup
 // report to Den. The OS process creation time includes module loading; the
@@ -177,13 +191,41 @@ const {
   shell,
   systemPreferences,
 } = require("electron");
+const desktopStartUrl = process.env.OPENWORK_ELECTRON_START_URL?.trim() || process.env.ELECTRON_START_URL?.trim();
+const desktopIndexPath = app.isPackaged
+  ? path.join(process.resourcesPath, "app-dist", "index.html")
+  : path.resolve(__dirname, "../../app/dist/index.html");
+const desktopDocument = URL.parse(desktopStartUrl || pathToFileURL(desktopIndexPath).href);
 const startNativeDictation = createNativeDictation({
   platform: process.platform, menu: Menu, processId: process.pid, systemRoot: process.env.SystemRoot,
 });
+const audioHelper = path.join(app.isPackaged ? path.join(process.resourcesPath, "helpers") : path.resolve(__dirname, "..", "resources", "helpers"),
+  process.platform === "win32" ? "openwork-dictation.exe" : "openwork-dictation");
+const [macMajor, macMinor] = process.platform === "darwin" ? process.getSystemVersion().split(".").map(Number) : [0, 0];
+const canPickAppAudio = (macMajor > 15 || (macMajor === 15 && macMinor >= 2)) && existsSync(audioHelper);
+let cameraFrame = null;
+let cameraUntil = 0;
+ipcMain.handle("openwork:media:camera", async (event, enable) => {
+  const frame = event.senderFrame;
+  const url = frame && URL.parse(frame.url);
+  if (!frame || event.sender !== mainWindow?.webContents || frame !== event.sender.mainFrame
+    || !url || !desktopDocument || url.protocol !== desktopDocument.protocol || url.host !== desktopDocument.host
+    || (url.protocol === "file:" && url.pathname !== desktopDocument.pathname)) return false;
+  if (!enable) { cameraFrame = null; return true; }
+  if (!mainWindow.isFocused()) return false;
+  if (process.platform === "darwin" && !await systemPreferences.askForMediaAccess("camera")) return false;
+  if (event.sender.isDestroyed() || frame !== event.sender.mainFrame) return false;
+  cameraFrame = frame;
+  cameraUntil = Date.now() + 10000;
+  return true;
+});
+ipcMain.on("openwork:media:application-available", event => {
+  event.returnValue = canPickAppAudio && event.sender === mainWindow?.webContents && event.senderFrame === event.sender.mainFrame;
+});
+ipcMain.on("openwork:media:application-audio", applicationAudio({ getWindow: () => mainWindow, document: desktopDocument, helper: audioHelper, supported: canPickAppAudio }));
 const speechDictation = createSpeechDictation({
   platform: process.platform,
-  helperPath: path.join(app.isPackaged ? path.join(process.resourcesPath, "helpers") : path.resolve(__dirname, "..", "resources", "helpers"),
-    process.platform === "win32" ? "openwork-dictation.exe" : "openwork-dictation"),
+  helperPath: audioHelper,
   infoPlist: path.resolve(path.dirname(process.execPath), "..", "Info.plist"),
   exists: existsSync,
   readText: (file) => readFileSync(file, "utf8"),
@@ -399,7 +441,6 @@ const uiControlServer = createUiControlServer({
   getWindow: () => createMainWindow(),
   browserTask: (args, options) => browserPanel?.browserTask(args, options) ?? { ok: false, code: "browser_unavailable" },
   redactPrivate: (texts) => redactPrivateTexts(texts),
-  terminalBlock: () => privateValues.terminal(),
   privateValueUse: (request, options) => privateValueUse.request(request, options),
   privateValuesOn: () => privateValues.enabled(),
   privateValueSources: () => privateValues.remembered(),
@@ -484,15 +525,26 @@ const userDataPath = BLANK_SLATE_LAUNCH.userDataPath ?? resolveUserDataPath({
 });
 app.setPath("userData", userDataPath);
 const ownsProfile = app.requestSingleInstanceLock();
-const analyticsAllowed = DESKTOP_DISTRIBUTION.flavor !== "enterprise";
+const analyticsAllowed = app.isPackaged && DESKTOP_DISTRIBUTION.flavor !== "enterprise";
+const desktopStartupLog = createStartupLog({ directory: path.join(userDataPath, "logs") });
 const desktopAnalytics = ownsProfile ? createDesktopAnalytics({
   directory: userDataPath,
   version: resolveAppVersion(app),
   allowed: analyticsAllowed,
+  summarizeStartup: desktopStartupLog.summarize,
+  resourceMonitor: createResourceMonitor({
+    version: resolveAppVersion(app),
+    totalBytes: os.totalmem(),
+    read: () => app.getAppMetrics(),
+    tabCount: () => browserPanel?.liveTabCount() ?? 0,
+    summary: (fields) => desktopAnalytics?.enqueue("desktop_resource_summary", {
+      app_version: resolveAppVersion(app), platform: process.platform, arch: process.arch, ...fields,
+    }),
+    warn: captureResourcePressure,
+  }),
   fetchBatch: (destination, batch, signal) => postAnalyticsBatch(electronNet.fetch, destination, batch, signal),
 }) : null;
 let startupFailed = false;
-const desktopStartupLog = createStartupLog({ directory: path.join(userDataPath, "logs") });
 const endAppReady = startupPhase("app.ready");
 app.once("quit", () => desktopStartupLog.close());
 const linuxDesktopIntegration = createLinuxDesktopIntegration({
@@ -1331,6 +1383,7 @@ const IDLE_ROUTER_INFO = Object.freeze({
 });
 
 let mainWindow = null;
+let mainWindowInView = null;
 const pendingDeepLinks = [];
 const nativeContextMenus = createNativeContextMenus({ Menu, clipboard, getWindow: () => mainWindow });
 
@@ -1376,15 +1429,18 @@ async function setBrowserSecretsEnabled(requested) {
 // or from what they paste into the card. The local server verifies the signed-in member's rollout and their
 // organization's rules with Den; this process asks it directly and trusts nothing the app window reports.
 const privateValues = createPrivateValues({
-  readPolicy: async () => {
+  readPolicy: async (fresh) => {
     const server = await runtimeManager.openworkServerInfo();
     if (!server.baseUrl || !(server.clientToken ?? server.ownerToken)) throw new Error("OpenWork server unavailable");
     // loopback-fetch: the local policy service verifies the signed-in Den identity.
-    const response = await fetch(`${server.baseUrl}/managed-policy/private-values`, {
+    const response = await fetch(`${server.baseUrl}/managed-policy/private-values${fresh ? "" : "?cached=1"}`, {
       headers: { Authorization: `Bearer ${server.clientToken ?? server.ownerToken}` }, signal: AbortSignal.timeout(10_000),
     });
     if (!response.ok) throw new Error("Private value policy unavailable");
     return response.json();
+  },
+  onChange: (sessionId) => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("openwork:computer:private-values", { sessionId });
   },
   onRecord: (record) => {
     void (async () => {
@@ -1423,11 +1479,8 @@ const privateValues = createPrivateValues({
     })().catch(() => undefined);
   },
   switches: createPrivateValueSwitchStore({ file: path.join(app.getPath("userData"), "private-values.json") }),
-  sources: createPrivateValueSourceStore({ file: path.join(app.getPath("userData"), "private-value-sources.json") }),
   // Each "Always" and each remembered command, per signed-in member, on this computer only. No value is in it.
   standing: createPrivateValueStandingStore({ directory: path.join(app.getPath("userData"), "private-value-standing") }),
-  // A command runs, and a value the person pastes into the card is typed, only after they confirmed exactly it,
-  // its field and this site in the chat.
   approveValues: (sessionId, request, signal) => computerControl.approveValues({ sessionId, site: request.site, use: request.use, fills: request.fills, limits: request.limits }, { signal }),
   grants: { list: () => computerControl.listValueGrants(), remove: (id) => computerControl.removeValueGrant(id) },
   secrets: browserSecrets,
@@ -1472,7 +1525,6 @@ browserPanel = createBrowserPanel({
   approveSecret: async (sessionId, request, signal) => isBrowserSecretKind(request.kind)
     && computerControl.approveCredential({ sessionId, site: request.site, secret: { label: request.label, kind: request.kind, field: request.field } }, { signal }),
   valuesEnabled: privateValues.enabled,
-  // The organization's rules and the person's own switches decide before the card; the card decides the rest.
   approveValues: (sessionId, request, signal) => privateValues.approve(sessionId, request, signal),
   noteValueFill: (sessionId, fill) => privateValues.note(sessionId, fill),
   // The approved command runs here, as the person, from their home folder: never in the agent's shell, so what
@@ -1506,26 +1558,6 @@ browserPanel = createBrowserPanel({
     if (!response.ok) throw new Error("Website rules unavailable");
     const payload = await response.json();
     return Array.isArray(payload?.rules) ? payload.rules : [];
-  },
-  checkPolicy: async (input) => {
-    if (!DESKTOP_POLICY_ENFORCEMENT_ENABLED) return;
-    let code = "policy_unavailable";
-    try {
-      const server = await runtimeManager.openworkServerInfo();
-      if (!server.baseUrl || !(server.clientToken ?? server.ownerToken)) throw new Error("Policy service unavailable");
-      // loopback-fetch: the policy service is the locally managed OpenWork server.
-      const response = await fetch(`${server.baseUrl}/managed-policy/evaluate`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${server.clientToken ?? server.ownerToken}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ action: input.external ? "browser_external" : "browser", input }), signal: AbortSignal.timeout(15_000),
-      });
-      if (response.ok) return;
-      const payload = await response.json();
-      if (payload?.code === "organization_policy_denied" || payload?.code === "policy_unavailable") code = payload.code;
-    } catch { /* Fail closed without exposing transport or response details. */ }
-    throw Object.assign(new Error(code === "organization_policy_denied"
-      ? "Your organization's policy blocked this browser request."
-      : "Your organization's policy could not be verified."), { code });
   },
 });
 
@@ -1576,29 +1608,98 @@ async function acceptConnectLink(rawUrl) {
   return verifyConnectLink(rawUrl);
 }
 
-async function persistConnectLinkClaims(claims) {
-  return withStartupPhase("org.activation", () => persistConnectLinkClaimsInner(claims));
+async function onDesktopActivated() {
+  releaseSpellcheckerAfterActivation();
+  await uiControlServer.start().catch((error) => {
+    console.warn("[ui-control] failed to start", error);
+  });
+  await runtimeManager.prepareFreshRuntime();
 }
 
-async function persistConnectLinkClaimsInner(claims) {
-  const previous = workspaceStore.readDesktopBootstrapConfigSync();
-  const config = await persistConnectLinkBranding(claims, {
-    persistBootstrap: (config, activation) => workspaceStore.setDesktopBootstrapConfig(config, activation),
-    applyBrandIconUrl: (iconUrl) => applyBrandIconUrl(iconUrl).catch((error) =>
-      brandIconFailure("connect-apply-failed", error)),
-    activatedAt: DESKTOP_DISTRIBUTION.flavor === "enterprise" ? new Date().toISOString() : null,
+const confirmActivation = createEnterpriseActivationConfirm({
+  showConfirmationDialog: createEnterpriseActivationConfirmWindow({ BrowserWindow, ipcMain, nativeTheme }),
+  getWindow: () => mainWindow && !mainWindow.isDestroyed() ? mainWindow : null,
+  env: process.env,
+});
+
+const setDesktopBootstrapFromIpc = createDesktopBootstrapSetter({
+  store: workspaceStore,
+  fetcher: electronNet.fetch,
+  distribution: DESKTOP_DISTRIBUTION,
+  now: () => new Date(),
+  isDevMode,
+  onActivated: onDesktopActivated,
+  desktopActivationRequired,
+  confirmActivation,
+});
+
+/** @typedef {import("@openwork/types/desktop-ipc").DesktopCommandResult<"connectLinkAccept">} ConnectLinkAcceptResult */
+
+/**
+ * @param {import("@openwork/types/connect-link").ConnectLinkVerifySuccess} verified
+ * @returns {Promise<ConnectLinkAcceptResult>}
+ */
+async function persistConnectLinkClaims(verified) {
+  return setDesktopBootstrapFromIpc.runExclusive(() => {
+    setDesktopBootstrapFromIpc.clearPreApprovals();
+    return persistConnectLinkClaimsInner(verified);
   });
-  if (
-    desktopActivationRequired(DESKTOP_DISTRIBUTION, previous)
-    && !desktopActivationRequired(DESKTOP_DISTRIBUTION, config)
-  ) {
-    releaseSpellcheckerAfterActivation();
-    await uiControlServer.start().catch((error) => {
-      console.warn("[ui-control] failed to start", error);
-    });
-    await runtimeManager.prepareFreshRuntime();
+}
+
+/**
+ * @param {import("@openwork/types/connect-link").ConnectLinkVerifySuccess} verified
+ * @returns {Promise<ConnectLinkAcceptResult>}
+ */
+async function persistConnectLinkClaimsInner({ claims, transport }) {
+  const signed = transport === "signed";
+  const replayed = /** @type {const} */ ({ ok: false, code: "replayed", message: "This connect link was already used on this machine." });
+  if (signed && await connectLinkReplayGuard.has(claims.jti)) return replayed;
+
+  const previous = workspaceStore.readDesktopBootstrapConfigSync();
+  const enterprise = DESKTOP_DISTRIBUTION.flavor === "enterprise";
+  if (enterprise) {
+    const origin = new URL(claims.den.baseUrl).origin;
+    const activation = enterpriseActivationComplete(previous) ? previous.enterpriseActivation : null;
+    const previousOrigin = activation ? new URL(activation.denBaseUrl).origin : null;
+    const previousApi = activation?.denApiBaseUrl ? URL.parse(activation.denApiBaseUrl)?.origin ?? null : null;
+    const claimedApiOrigin = new URL(claims.den.apiBaseUrl || claims.den.baseUrl).origin;
+    const apiOrigin = claimedApiOrigin === origin ? null : claimedApiOrigin;
+    const trustChanges = origin !== previousOrigin || claimedApiOrigin !== previousApi;
+    if (trustChanges) {
+      const confirmation = await confirmActivation({
+        origin, apiOrigin, previousOrigin, previousApiOrigin: previousApi === previousOrigin ? null : previousApi,
+        reason: !previousOrigin ? "initial" : origin !== previousOrigin ? "server_switch"
+          : !previousApi ? "api_backfill" : "api_change",
+      });
+      if (confirmation.status !== "approved") {
+        if (confirmation.status === "declined") {
+          return { ok: false, code: "activation_declined", message: "Activation was cancelled." };
+        }
+        throw new Error(ACTIVATION_CONFIRM_UNAVAILABLE_MESSAGE);
+      }
+    }
   }
-  return config;
+
+  // Consume only after confirmation, but before mutating bootstrap. If the
+  // replay ledger cannot be persisted, fail closed and leave bootstrap alone.
+  if (signed && !await connectLinkReplayGuard.remember(claims.jti)) return replayed;
+
+  return withStartupPhase("org.activation", async () => {
+    const config = await persistConnectLinkBranding(claims, {
+      persistBootstrap: (config, activation) => workspaceStore.setDesktopBootstrapConfig(config, activation),
+      requireActivation: previous.requireActivation,
+      applyBrandIconUrl: (iconUrl) => applyBrandIconUrl(iconUrl).catch((error) =>
+        brandIconFailure("connect-apply-failed", error)),
+      activatedAt: enterprise ? new Date().toISOString() : null,
+    });
+    if (
+      desktopActivationRequired(DESKTOP_DISTRIBUTION, previous)
+      && !desktopActivationRequired(DESKTOP_DISTRIBUTION, config)
+    ) {
+      await onDesktopActivated();
+    }
+    return { ok: true, config };
+  });
 }
 
 function normalizePlatform(value) {
@@ -1754,6 +1855,13 @@ const describeThisComputer = createComputerDescriber({
 });
 /** The id the renderer last registered this install's runner with; Den names this desktop's device by it. */
 let registeredRunnerId = null;
+const computerTerminalHost = createComputerTerminalHost({
+  readBootstrap: () => workspaceStore.readDesktopBootstrapConfigSync(),
+  loadHost: () => loadComputerTerminalHost(app.isPackaged ? process.resourcesPath : undefined),
+  fetcher: electronNet.fetch,
+  spawn: pty.spawn,
+  cwd: () => app.getPath("home"),
+});
 const automationRunnerDisabledBy = automationRunnerDisabledReason(process.env);
 if (automationRunnerDisabledBy) {
   console.info(`[automation-runner] disabled by ${automationRunnerDisabledBy}; renderer runner configuration will be ignored`);
@@ -1783,6 +1891,7 @@ const desktopAutomationRunner = createDesktopAutomationRunner({
   },
   // `reason` tells a disconnected computer (wait for a new sign-in) from a credential to replace now.
   onCredentialRejected: (rejection) => {
+    if (rejection.reason === COMPUTER_DISCONNECTED_ERROR) void computerTerminalHost.clearCredential();
     if (!mainWindow || mainWindow.isDestroyed()) return;
     mainWindow.webContents.send(AUTOMATION_RUNNER_CREDENTIAL_REJECTED_EVENT, rejection);
   },
@@ -1864,6 +1973,7 @@ let prepareUpdaterForQuit = async (_canArm = () => true) => {};
 const quitSequencer = createQuitSequencer({
   stop: async () => {
     // No secret outlives the app, nor the wait for the rest to shut down.
+    const terminalStopped = computerTerminalHost.clearCredential();
     browserSecrets.clear();
     keepAwake.releaseAll();
     showShutdownScreen();
@@ -1874,6 +1984,7 @@ const quitSequencer = createQuitSequencer({
       }).then(() => disposeRuntimeBeforeQuit()),
       uiControlServer.stop(),
       computerControl.reset(true),
+      terminalStopped,
     ]);
   },
   quit: () => {
@@ -1897,7 +2008,7 @@ function assertOpenworkServerReady(info) {
   return info;
 }
 
-async function bootRuntimeForSelectedWorkspace() {
+async function bootRuntimeForSelectedWorkspace(attempt) {
   if (typeof process.env.OPENWORK_EVAL_FATAL_DESKTOP_BOOTSTRAP_FAILURE === "string") {
     throw new Error(process.env.OPENWORK_EVAL_FATAL_DESKTOP_BOOTSTRAP_FAILURE);
   }
@@ -1918,6 +2029,7 @@ async function bootRuntimeForSelectedWorkspace() {
   }
   if (!workspacePaths.includes(workspaceRoot)) workspacePaths.unshift(workspaceRoot);
 
+  attempt.failureReason = "engine_start_failed";
   let bootWorkspace = workspace;
   let bootWorkspaceRoot = workspaceRoot;
   let engine;
@@ -1927,6 +2039,9 @@ async function bootRuntimeForSelectedWorkspace() {
       workspacePaths,
     });
   } catch (error) {
+    // A slow engine is not evidence that the selected workspace is broken.
+    // Don't spend another startup budget or silently switch the user's folder.
+    if (error?.code === "ENGINE_START_TIMEOUT") throw error;
     const fallback = list.workspaces.find((entry) => {
       const candidatePath = String(entry?.path ?? "").trim();
       return candidatePath && candidatePath !== workspaceRoot;
@@ -1954,12 +2069,15 @@ async function bootRuntimeForSelectedWorkspace() {
       watchedId: String(fallback.id ?? ""),
     }).catch(() => undefined);
   }
+  attempt.failureReason = "server_start_failed";
   const openworkServer = assertOpenworkServerReady(await runtimeManager.openworkServerInfo());
   return { ok: true, skipped: false, engine, openworkServer, workspaceId: bootWorkspace.id ?? null };
 }
 
 function startRuntimeBootstrap() {
-  runtimeBootstrapPromise = withStartupPhase("runtime.start", bootRuntimeForSelectedWorkspace).catch(async (error) => {
+  const attempt = { failureReason: "workspace_bootstrap_failed" };
+  runtimeBootstrapPromise = withStartupPhase("runtime.start", () => bootRuntimeForSelectedWorkspace(attempt)).catch(async (error) => {
+    desktopAnalytics?.runtimeSettled("failed", attempt.failureReason === "engine_start_failed" ? error : undefined);
     // Startup diagnostics only carry "engine_failed"; Sentry gets the real
     // error, with the member's workspace folders redacted.
     const list = await workspaceStore.readWorkspaceState().catch(() => null);
@@ -1968,6 +2086,7 @@ function startRuntimeBootstrap() {
       .filter(Boolean);
     captureStartupException(error, { surface: "desktop-boot", route: "runtime.start" }, { workspacePaths });
     return {
+      failureReason: attempt.failureReason,
       ok: false,
       error: error instanceof Error ? error.message : String(error),
     };
@@ -1980,6 +2099,7 @@ function startRuntimeBootstrap() {
 function recordStartupEngineSettled(result) {
   // Cosmetic Shell work never precedes the initial runtime readiness attempt.
   if (result?.ok !== false) resolveShortcutRuntimeReady();
+  if (result?.ok && !result.skipped) desktopAnalytics?.runtimeSettled("ready");
   if (startupTimings.engineSettledAt !== null) return;
   startupTimings.engineSettledAt = Date.now();
   startupTimings.engine = result?.ok === false ? "failed" : result?.skipped ? "skipped" : "ready";
@@ -2223,6 +2343,13 @@ function applyNativeTheme(mode) {
   return true;
 }
 
+function assertDesktopBootstrapSender(event) {
+  const contents = mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : null;
+  if (!contents || event.sender !== contents || !event.senderFrame || event.senderFrame !== contents.mainFrame) {
+    throw new Error("Linking or changing the desktop configuration requires the main OpenWork window.");
+  }
+}
+
 // Desktop IPC command registry. Every command invokable from the renderer's
 // desktopBridge Proxy (apps/app/src/app/lib/desktop.ts) has exactly one
 // entry here; handlers receive the ipcMain event followed by the renderer
@@ -2230,7 +2357,8 @@ function applyNativeTheme(mode) {
 // DesktopCommandMap contract (packages/types/src/desktop-ipc.ts): a missing,
 // extra, or renamed command fails `pnpm --filter @openwork/desktop
 // typecheck:electron`.
-/** @type {import("@openwork/types/desktop-ipc").DesktopCommandHandlers<import("electron").IpcMainInvokeEvent>} */
+/** @typedef {import("@openwork/types/desktop-ipc").DesktopCommandHandlers<import("electron").IpcMainInvokeEvent>} DesktopCommandHandlers */
+/** @type {DesktopCommandHandlers} */
 const desktopCommandHandlers = {
   "__startNativeDictation": async (event, requestId) => startNativeDictation.start(event, mainWindow, requestId),
   "__cancelNativeDictationStart": async (event, requestId) => startNativeDictation.cancel(event, requestId),
@@ -2239,7 +2367,7 @@ const desktopCommandHandlers = {
   "__stopSpeechDictation": async (event, requestId) => speechDictation.stop(event, requestId),
   "__abortSpeechDictation": async (event, requestId) => speechDictation.abort(event, requestId),
   "workspaceBootstrap": async (event, ...args) => {
-      return workspaceStore.readWorkspaceState();
+      return workspaceStore.bootstrapWorkspaces();
   },
   "workspaceSetSelected": async (event, ...args) => {
       return workspaceStore.setSelectedWorkspace(typeof args[0] === "string" ? args[0] : "");
@@ -2385,9 +2513,9 @@ const desktopCommandHandlers = {
         ...(input?.windowId !== undefined ? { windowId: input.windowId } : {}),
       });
   },
-  "computerSetup": async (event, permission) => {
+  "computerSetup": async (event, permission, mode) => {
       assertComputerSender(event);
-      return computerControl.setup({ permission });
+      return computerControl.setup({ permission, single: mode === "single" });
   },
   "computerDismissSetup": async (event, setupId) => {
       assertComputerSender(event);
@@ -2445,6 +2573,28 @@ const desktopCommandHandlers = {
   "computerListPrivateValues": async (event) => {
       assertComputerSender(event);
       return privateValues.list();
+  },
+  "computerPrivateValueChat": async (event, sessionId) => {
+      assertComputerSender(event);
+      return privateValues.chat(String(sessionId));
+  },
+  "computerSetPrivateValueHandsOff": async (event, sessionId, on) => {
+      assertComputerSender(event);
+      return privateValues.setHandsOff(String(sessionId), on === true);
+  },
+  "computerPrivateValueReceiptAction": async (event, sessionId, receiptId, action) => {
+      assertComputerSender(event);
+      if (typeof action !== "string") return { ok: false };
+      return privateValues.receiptAction(String(sessionId), String(receiptId), action);
+  },
+  "computerStopPrivateValueKey": async (event, sessionId, keyId) => {
+      assertComputerSender(event);
+      return privateValues.stopKey(String(sessionId), String(keyId));
+  },
+  "computerSetPrivateValueAsk": async (event, dial) => {
+      assertComputerSender(event);
+      if (typeof dial !== "string") return { ok: false };
+      return privateValues.setAsk(dial);
   },
   "computerSetPrivateValueSwitch": async (event, name, enabled) => {
       assertComputerSender(event);
@@ -2516,37 +2666,26 @@ const desktopCommandHandlers = {
       return typeof input?.sessionId === "string" && typeof input?.secretRef === "string" && browserSecrets.remove(input.sessionId, input.secretRef);
   },
   "getDesktopBootstrapConfig": async (event, ...args) => {
-      return workspaceStore.getDesktopBootstrapConfig();
+      return setDesktopBootstrapFromIpc.runExclusive(() => workspaceStore.getDesktopBootstrapConfig());
   },
   "debugDesktopBootstrapConfig": async (event, ...args) => {
       return workspaceStore.debugDesktopBootstrapConfig();
   },
-  "clearDesktopBootstrapConfig": async (event, ...args) => {
-      return workspaceStore.clearDesktopBootstrapConfig();
+  "clearDesktopBootstrapConfig": async (event) => {
+      assertDesktopBootstrapSender(event);
+      return setDesktopBootstrapFromIpc.runExclusive(async () => {
+        setDesktopBootstrapFromIpc.clearPreApprovals();
+        await computerTerminalHost.clearCredential();
+        return workspaceStore.clearDesktopBootstrapConfig();
+      });
+  },
+  "resolveEnterpriseActivationTarget": async (event, ...args) => {
+      assertDesktopBootstrapSender(event);
+      return setDesktopBootstrapFromIpc.resolveEnterpriseActivationTarget(args[0] ?? {});
   },
   "setDesktopBootstrapConfig": async (event, ...args) => {
-      const previous = workspaceStore.readDesktopBootstrapConfigSync();
-      // A locked installation must never be able to unlock itself by writing
-      // policy through the bridge. The activation requirement is cleared only
-      // by an administrator editing desktop-bootstrap.json on disk (which this
-      // process reads, never writes) or by a completed Den activation.
-      const requested = args[0] ?? {};
-      const guarded = desktopActivationRequired(DESKTOP_DISTRIBUTION, previous)
-          && requested?.requireActivation === false
-        ? { ...requested, requireActivation: true }
-        : requested;
-      const next = await workspaceStore.setDesktopBootstrapConfig(guarded);
-      if (
-        desktopActivationRequired(DESKTOP_DISTRIBUTION, previous)
-        && !desktopActivationRequired(DESKTOP_DISTRIBUTION, next)
-      ) {
-        releaseSpellcheckerAfterActivation();
-        await uiControlServer.start().catch((error) => {
-          console.warn("[ui-control] failed to start", error);
-        });
-        await runtimeManager.prepareFreshRuntime();
-      }
-      return next;
+      assertDesktopBootstrapSender(event);
+      return setDesktopBootstrapFromIpc(args[0] ?? {});
   },
   "connectLinkVerify": async (event, ...args) => {
       // Read-only check — parses + verifies the deep link, writes nothing.
@@ -2560,24 +2699,12 @@ const desktopCommandHandlers = {
       return verified;
   },
   "connectLinkAccept": async (event, ...args) => {
-      // The renderer passes the raw URL back after the user confirmed; claims
-      // shaped in the renderer are never trusted (desktop-ipc trust boundary).
+      assertDesktopBootstrapSender(event);
+      // The renderer passes the raw URL back; only the main process verifies it
+      // and confirms any change of activation origin with a native dialog.
       const verified = await acceptConnectLink(String(args[0] ?? ""));
       if (verified.ok === false) return verified;
-      if (verified.transport === "exchange") {
-        const config = await persistConnectLinkClaims(verified.claims);
-        return { ok: true, config };
-      }
-      if (await connectLinkReplayGuard.has(verified.claims.jti)) {
-        return { ok: false, code: "replayed", message: "This connect link was already used on this machine." };
-      }
-      // Consume before mutation. If the replay ledger cannot be persisted,
-      // fail closed and leave the existing bootstrap untouched.
-      if (!(await connectLinkReplayGuard.remember(verified.claims.jti))) {
-        return { ok: false, code: "replayed", message: "This connect link was already used on this machine." };
-      }
-      const config = await persistConnectLinkClaims(verified.claims);
-      return { ok: true, config };
+      return persistConnectLinkClaims(verified);
   },
   "nukeOpenworkAndOpencodeConfigPreview": async (event, ...args) => {
       return buildNukeManifest({
@@ -2590,8 +2717,9 @@ const desktopCommandHandlers = {
       });
   },
   "nukeOpenworkAndOpencodeConfigAndExit": async (event, ...args) => {
-      analyticsDestination = null;
+      setDesktopBootstrapFromIpc.clearPreApprovals();
       desktopAnalytics?.configure(null, "");
+      await computerTerminalHost.clearCredential();
       return executeNukeFreshStart({
         app,
         session,
@@ -2615,6 +2743,9 @@ const desktopCommandHandlers = {
   "automationRunnerConfigure": async (event, ...args) => {
       const runnerId = typeof args[0]?.runnerId === "string" ? args[0].runnerId.trim() : "";
       registeredRunnerId = runnerId || null;
+      if (!quitInProgress() && isComputerTerminalSender(event)) {
+        computerTerminalHost.configure(args[0] ? { ...args[0], runnerId } : null);
+      }
       return desktopAutomationRunner.configure(args[0] ?? null);
   },
   "openworkServerRestart": async (event, ...args) => {
@@ -2739,7 +2870,11 @@ const desktopCommandHandlers = {
       );
   },
   "resetOpenworkState": async (event, ...args) => {
-      return workspaceStore.resetOpenworkState();
+      return setDesktopBootstrapFromIpc.runExclusive(async () => {
+        setDesktopBootstrapFromIpc.clearPreApprovals();
+        await computerTerminalHost.clearCredential();
+        return workspaceStore.resetOpenworkState();
+      });
   },
   "opencodeMcpAuth": async (event, ...args) => {
       return runtimeManager.opencodeMcpAuth(String(args[0] ?? "").trim(), String(args[1] ?? "").trim());
@@ -2810,63 +2945,20 @@ const desktopCommandHandlers = {
       if (!target) return [];
       const canonicalTarget = await realpath(target).catch(() => null);
       if (!canonicalTarget) return [];
-      const platform = process.platform;
+      const discovered = await discoverOpenWithApplications(canonicalTarget);
+      const isMac = process.platform === "darwin";
+      const macIcons = isMac ? await resolveMacAppIcons(discovered.map(({ appPath }) => appPath)).catch(() => null) : null;
       const results = [];
-
-      try {
-        if (platform === "darwin") {
-          // Scan /Applications and /System/Applications for .app bundles
-          const appDirs = ["/Applications", "/System/Applications", "/Applications/Utilities", `${os.homedir()}/Applications`];
-          const seen = new Set();
-          for (const dir of appDirs) {
-            let entries;
-            try { entries = await readdir(dir); } catch { continue; }
-            for (const entry of entries) {
-              if (!entry.endsWith(".app")) continue;
-              const appPath = path.join(dir, entry);
-              if (seen.has(appPath)) continue;
-              seen.add(appPath);
-              const name = entry.replace(/\.app$/i, "");
-              let icon = null;
-              try {
-                const img = await app.getFileIcon(appPath, { size: "small" });
-                icon = img.isEmpty() ? null : img.toDataURL();
-              } catch {}
-              results.push({ name, appPath, icon });
-            }
-          }
-        } else if (platform === "linux") {
-          // Parse .desktop files in standard directories
-          const desktopDirs = ["/usr/share/applications", "/usr/local/share/applications", `${os.homedir()}/.local/share/applications`];
-          const seen = new Set();
-          for (const dir of desktopDirs) {
-            let entries;
-            try { entries = await readdir(dir); } catch { continue; }
-            for (const entry of entries) {
-              if (!entry.endsWith(".desktop")) continue;
-              const filePath = path.join(dir, entry);
-              if (seen.has(filePath)) continue;
-              seen.add(filePath);
-              try {
-                const content = await readFile(filePath, "utf-8");
-                const nameMatch = content.match(/^Name=(.+)$/m);
-                const execMatch = content.match(/^Exec=(.+)$/m);
-                if (!nameMatch || !execMatch) continue;
-                const name = nameMatch[1].trim();
-                // The installed desktop entry is the identity. Never return its
-                // Exec string as an executable path controlled by the renderer.
-                const appPath = filePath;
-                let icon = null;
-                try {
-                  const img = await app.getFileIcon(filePath, { size: "small" });
-                  icon = img.isEmpty() ? null : img.toDataURL();
-                } catch {}
-                results.push({ name, appPath, icon });
-              } catch {}
-            }
-          }
+      for (const { name, appPath } of discovered) {
+        let icon = macIcons?.get(appPath) ?? null;
+        if (!isMac) {
+          try {
+            const img = await app.getFileIcon(appPath, { size: "small" });
+            icon = img.isEmpty() ? null : img.toDataURL();
+          } catch {}
         }
-      } catch {}
+        results.push({ name, appPath, icon });
+      }
 
       openWithApplications.remember(event.sender.id, canonicalTarget, results.map((application) => application.appPath));
       return results;
@@ -2902,7 +2994,7 @@ const desktopCommandHandlers = {
       const requestInit = {
         method: typeof init.method === "string" ? init.method : undefined,
         headers: init.headers && typeof init.headers === "object" ? init.headers : undefined,
-        body: typeof init.body === "string" ? init.body : undefined,
+        body: typeof init.body === "string" || init.body instanceof Uint8Array ? init.body : undefined,
         credentials: "omit",
         cache: "no-store",
         ...(init.redirect === "error" ? { redirect: "error" } : {}),
@@ -2924,7 +3016,8 @@ const desktopCommandHandlers = {
           status: response.status,
           statusText: response.statusText,
           headers: Array.from(response.headers.entries()),
-          body: await response.text(),
+          // IPC structured-clones typed arrays; leave decoding to the renderer's Response.
+          body: response.body === null ? null : new Uint8Array(await response.arrayBuffer()),
         };
       };
       const method = (requestInit.method ?? "GET").toUpperCase();
@@ -3047,10 +3140,12 @@ function assertDesktopActivation() {
   }
 }
 
+function assertDesktopCommandAvailable(command) {
+  if (!enterprisePreactivationCommandAllowed(command)) assertDesktopActivation();
+}
+
 async function handleDesktopInvoke(event, command, ...args) {
-  if (!enterprisePreactivationCommandAllowed(command)) {
-    assertDesktopActivation();
-  }
+  assertDesktopCommandAvailable(command);
   const handler = desktopCommandHandlers[command];
   if (!handler) {
     throw new Error(`Electron desktop bridge method is not implemented yet: ${command}`);
@@ -3058,6 +3153,12 @@ async function handleDesktopInvoke(event, command, ...args) {
   try {
     return await handler(event, ...args);
   } catch (error) {
+    // Electron only carries the message of an invoke rejection to the renderer.
+    // Send the typed recovery copy, without any internal cause details.
+    if (command === "setDesktopBootstrapConfig"
+      && ["activation_declined", "activation_invalid", "activation_unavailable"].includes(error?.code)) {
+      throw new Error(`${error.code}: ${error.message}`);
+    }
     throw new Error(desktopErrorMessageWithCauses(error), { cause: error });
   }
 }
@@ -3150,6 +3251,17 @@ async function createMainWindowInner() {
   mainWindow.on("enter-full-screen", publishFullscreen);
   mainWindow.on("leave-full-screen", publishFullscreen);
 
+  const trackedWindow = mainWindow;
+  const windowInView = trackWindowInView({
+    window: trackedWindow,
+    powerMonitor,
+    alwaysInView: remoteDebugPort > 0,
+    publish: (inView) => {
+      if (!trackedWindow.isDestroyed()) trackedWindow.webContents.send("openwork:window-in-view", inView);
+    },
+  });
+  mainWindowInView = windowInView;
+
   mainWindow.webContents.on("context-menu", (_event, params) => {
     void nativeContextMenus.showEditing(params).catch((error) => {
       console.warn("[context-menu] Could not open editing menu", error);
@@ -3176,12 +3288,16 @@ async function createMainWindowInner() {
 
   // Windows only: never start a staged update while the session is ending.
   mainWindow.on("session-end", () => {
+    void computerTerminalHost.clearCredential();
     desktopAnalytics?.close();
     holdInstallForSessionEnd();
   });
 
   mainWindow.on("closed", () => {
+    void computerTerminalHost.clearCredential();
     browserPanel.destroy();
+    windowInView.dispose();
+    if (mainWindowInView === windowInView) mainWindowInView = null;
     mainWindow = null;
   });
 
@@ -3199,16 +3315,19 @@ async function createMainWindowInner() {
   });
   mainWindow.webContents.on("render-process-gone", (_event, details) => {
     if (quitInProgress()) return;
+    void computerTerminalHost.clearCredential();
     desktopAnalytics?.rendererGone(details.reason);
     recoverRendererCrash(details);
   });
 
-  mainWindow.webContents.setWindowOpenHandler(({ url, frameName }) => {
+  const surfaces = new Set();
+  mainWindow.webContents.setWindowOpenHandler(({ url, frameName, features }) => {
+    if (SURFACE_POPOUT_NAME.test(frameName) && (url !== "about:blank" || surfaces.size >= 3)) return { action: "deny" };
     // The computer use watch view, popped out of the chat (see computer-popout.ts).
     // The chat renders into it, so it never loads anything else.
     const computerPopout = computerPopoutWindowOptions({ url, frameName });
     if (computerPopout) return { action: "allow", overrideBrowserWindowOptions: computerPopout };
-    const floatingView = floatingViewWindowOptions({ url, frameName, dark: nativeTheme.shouldUseDarkColors });
+    const floatingView = floatingViewWindowOptions({ url, frameName, features, dark: nativeTheme.shouldUseDarkColors });
     if (floatingView) return { action: "allow", overrideBrowserWindowOptions: floatingView };
 
     if (url.startsWith("file://")) {
@@ -3234,12 +3353,17 @@ async function createMainWindowInner() {
 
   mainWindow.webContents.on("did-create-window", (child, { frameName }) => {
     if (!floatingViewWindowOptions({ url: "about:blank", frameName })) return;
-    attachFloatingViewWindow(child);
+    const kind = frameName === BROWSER_POPOUT_NAME ? "browser" : SURFACE_POPOUT_NAME.test(frameName) ? "surface" : "artifact";
+    if (kind === "surface") {
+      surfaces.add(child);
+      child.once("closed", () => surfaces.delete(child));
+    }
+    attachFloatingViewWindow(child, kind);
     applicationMenu.applyVisibility(child);
-    browserPanel.adoptPopOutWindow(child);
+    if (kind === "browser") browserPanel.adoptPopOutWindow(child);
     const closeWithMain = () => { if (!child.isDestroyed()) child.close(); };
-    mainWindow?.once("closed", closeWithMain);
-    child.once("closed", () => mainWindow?.off("closed", closeWithMain));
+    trackedWindow.once("closed", closeWithMain);
+    child.once("closed", () => trackedWindow.off("closed", closeWithMain));
   });
 
   mainWindow.webContents.on("did-create-window", (child, { frameName }) => {
@@ -3277,6 +3401,7 @@ async function createMainWindowInner() {
   let mainNavigationRevision = 0;
   mainWindow.webContents.on("did-start-navigation", (_event, url, isInPlace, isMainFrame) => {
     if (!isMainFrame || isInPlace) return;
+    void computerTerminalHost.clearCredential();
     const revision = ++mainNavigationRevision;
     if (browserPanel.isMainWindowAllowedNavigation(url)) return;
     // Capture the originating contents: the window may be replaced before
@@ -3288,13 +3413,10 @@ async function createMainWindowInner() {
     routeBlockedNavigationOnce(url);
   });
 
-  const startUrl = process.env.OPENWORK_ELECTRON_START_URL?.trim() || process.env.ELECTRON_START_URL?.trim();
-  if (startUrl) {
-    await mainWindow.loadURL(startUrl);
+  if (desktopStartUrl) {
+    await mainWindow.loadURL(desktopStartUrl);
   } else {
-    const packagedIndexPath = path.join(process.resourcesPath, "app-dist", "index.html");
-    const devIndexPath = path.resolve(__dirname, "../../app/dist/index.html");
-    await mainWindow.loadFile(app.isPackaged ? packagedIndexPath : devIndexPath);
+    await mainWindow.loadFile(desktopIndexPath);
   }
 
   return mainWindow;
@@ -3318,32 +3440,30 @@ ipcMain.on("openwork:desktop-distribution-sync", (event) => {
 ipcMain.on("openwork:window-fullscreen-sync", (event) => {
   event.returnValue = BrowserWindow.fromWebContents(event.sender)?.isFullScreen() ?? false;
 });
-const fromAnalyticsFrame = (event) => Boolean(mainWindow && event.sender === mainWindow.webContents && event.senderFrame === event.sender.mainFrame);
-/** @type {{ host: string, key: string, distinctId: string } | null | undefined} */
-let analyticsDestination;
-const applyAnalyticsDestination = () => analyticsDestination !== undefined && desktopAnalytics?.configure(analyticsDestination,
-  analyticsDestination ? createHash("sha256").update(`${analyticsDestination.host}\n${analyticsDestination.key}`).digest("hex") : "");
-ipcMain.on("openwork:analytics:launch-id", (event) => {
-  event.returnValue = fromAnalyticsFrame(event) ? desktopAnalytics?.launchId ?? null : null;
+ipcMain.on("openwork:window-in-view-sync", (event) => {
+  event.returnValue = event.sender === mainWindow?.webContents ? mainWindowInView?.inView() ?? true : true;
 });
-ipcMain.on("openwork:analytics:configure", (event, config) => {
-  event.returnValue = false;
-  if (!fromAnalyticsFrame(event)) return;
-  analyticsDestination = analyticsAllowed && config?.host === "https://us.i.posthog.com"
-    && typeof config.key === "string" && /^phc_[A-Za-z0-9]{1,124}$/.test(config.key) && typeof config.distinctId === "string"
-    ? { host: config.host, key: config.key, distinctId: config.distinctId } : null;
-  event.returnValue = applyAnalyticsDestination() === true;
-});
-ipcMain.handle("openwork:analytics:enqueue", (event, name, properties) => fromAnalyticsFrame(event)
-  && desktopAnalytics?.enqueue(name, properties) === true);
-ipcMain.on("openwork:analytics:flush", (event) => {
-  if (fromAnalyticsFrame(event)) void desktopAnalytics?.flush();
-});
-ipcMain.on("openwork:analytics:ready", (event) => {
-  if (fromAnalyticsFrame(event)) desktopAnalytics?.advance("app_ready");
-});
+registerDesktopAnalyticsIpc({ ipcMain, desktopAnalytics, getMainWindow: () => mainWindow });
 
 ipcMain.handle("openwork:desktop", handleDesktopInvoke);
+const desktopStreamFetch = createDesktopStreamFetch((url, init) => fetchFiniteDesktopHttp(url, init, electronNet.fetch));
+ipcMain.on(DESKTOP_STREAM_FETCH_CHANNEL, (event, payload) => {
+  const [port] = event.ports;
+  if (!port || event.ports.length !== 1 || !Array.isArray(payload) || event.sender !== mainWindow?.webContents
+    || event.senderFrame !== event.sender.mainFrame) {
+    for (const rejected of event.ports) rejected.close();
+    return;
+  }
+  try {
+    assertDesktopCommandAvailable("__fetch");
+  } catch (error) {
+    port.postMessage({ type: "error", message: desktopErrorMessageWithCauses(error) });
+    port.close();
+    return;
+  }
+  const [url, init] = payload;
+  void desktopStreamFetch(event.sender, port, url, init);
+});
 ipcMain.handle("openwork:shell:openExternal", async (_event, url) => {
   if (typeof url !== "string" || url.trim().length === 0) {
     return { ok: false, error: "empty url" };
@@ -3407,6 +3527,15 @@ ipcMain.handle("openwork:remote-session-access:set", async (event, mode) => {
   assertSessionAccessSender(event);
   if (mode !== "off" && mode !== "created" && mode !== "all") throw new Error("Choose what other devices can do on this computer.");
   return desktopAutomationRunner.setSessionAccess(mode);
+});
+
+const isComputerTerminalSender = registerComputerTerminalIpc({
+  ipcMain, dialog,
+  host: computerTerminalHost,
+  getWindow: () => mainWindow,
+  document: desktopDocument,
+  assertActivation: assertDesktopActivation,
+  isQuitting: quitInProgress,
 });
 
 // ── Terminal IPC ────────────────────────────────────────────────────────
@@ -3567,33 +3696,11 @@ or use: pnpm dev:worktree`);
 
   app.whenReady().then(() => withStartupPhase("bootstrap.apply", async () => {
     endAppReady();
-    if (analyticsAllowed && app.isPackaged) {
-      const refreshAnalyticsRollout = async () => {
-        try {
-          const response = await electronNet.fetch("https://api.app.openworklabs.com/v1/features", {
-            credentials: "omit", redirect: "error", cache: "no-store", signal: AbortSignal.timeout(5_000),
-          });
-          if (!response.ok) return;
-          const rollout = await response.json();
-          if (rollout?.version !== 1 || !rollout.features) return;
-          desktopAnalytics?.setRollout(rollout.features.durableDesktopAnalytics === true);
-          const enabled = applyAnalyticsDestination() === true;
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send("openwork:analytics:mode", enabled);
-          }
-        } catch {
-          // A network error isn't a rollout change. Keep recording offline.
-        }
-      };
-      void refreshAnalyticsRollout();
-      const rolloutTimer = setInterval(refreshAnalyticsRollout, 5 * 60_000);
-      rolloutTimer.unref();
-      app.once("quit", () => clearInterval(rolloutTimer));
-    }
     holdSpellcheckerUntilActivation(workspaceStore.readDesktopBootstrapConfigSync());
     const systemCaCertificates = await runtimeManager.systemCaCertificates();
     session.defaultSession.setCertificateVerifyProc(createSystemCaCertificateVerifyProc(systemCaCertificates));
-    installMediaPermissionHandlers(session, () => mainWindow);
+    installMediaPermissionHandlers(session, () => mainWindow, contents =>
+      Boolean(cameraFrame && contents?.mainFrame === cameraFrame && Date.now() < cameraUntil));
     await runPendingNukeCleanup({
       env: process.env,
       homedir: os.homedir(),
@@ -3689,6 +3796,7 @@ or use: pnpm dev:worktree`);
     // would block the main thread, and the quit, until someone dismissed it.
     if (quitInProgress()) return;
     startupFailed = true;
+    desktopAnalytics?.startupFailed();
     dialog.showErrorBox(
       `${APP_NAME} could not start`,
       "OpenWork hit an unexpected startup error. Quit and reopen the app. If it continues, switch to a Stable build and share the diagnostics with support.",

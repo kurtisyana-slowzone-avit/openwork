@@ -1,4 +1,7 @@
 /** @jsxImportSource react */
+import { ConnectionDeviceSettings } from "@/react-app/design-system/mcp-app-devices";
+import { connectorSetupDestination, useOrganizationNavigation } from "@/react-app/infra/organization-navigation";
+import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
 import { useEffect, useId, useMemo, useReducer, useRef, useState, type ReactNode, type SetStateAction } from "react";
 import { createPortal } from "react-dom";
 import { useQuery } from "@tanstack/react-query";
@@ -13,15 +16,12 @@ import {
   FileText,
   FolderOpen,
   Info,
-  Laptop,
   LayoutGrid,
   Loader2,
-  Lock,
   Plug,
   Plus,
   Power,
   Settings2,
-  TriangleAlert,
 } from "lucide-react";
 
 import { desktopRestrictionNotice } from "../../../../app/cloud/desktop-app-restrictions";
@@ -30,10 +30,14 @@ import { isBuiltInOpenWorkExtension, getMcpServerName, type McpDirectoryInfo } f
 import { evaluateEnablement } from "../../../../app/enablement";
 import type { EnablementResult } from "../../../../app/extensions";
 import type { CloudImportedPlugin, CloudImportedPluginFile } from "../../../../app/cloud/import-state";
-import { ExtensionCard } from "../../../design-system/extension-card";
+import { connectorTitle, ExtensionCard, LibraryRowSource } from "../../../design-system/extension-card";
 import { ExtensionDetailModal } from "../../../design-system/extension-detail-modal";
 import { LibraryBreadcrumbs, type LibraryBreadcrumb } from "../../../design-system/library-breadcrumbs";
 import { resolveExtensionIconUrl } from "../../../design-system/extension-icon-src";
+import { onboardingConnectorLogo } from "../../../design-system/connector-logos";
+import { discoveryPresets, matchesConnector, needsAccessRequest, suitePresets } from "../connector-catalog";
+import { ConnectorAccessRequest } from "./connector-access-request";
+import { useConnectorRequests } from "../use-connector-requests";
 import {
   isOrgMcpConnectionReady,
   isOrgMcpConnectionItem,
@@ -45,7 +49,6 @@ import {
 import {
   extensionFilterLabel,
   extensionTaxonomyLabel,
-  libraryInventoryFilters,
   isLibraryMcpDirectoryEntry,
   matchesExtensionFilter,
   primaryLibraryFilter,
@@ -64,10 +67,10 @@ import {
   revealDesktopItemInDir,
   type OpencodeConfigFile,
 } from "../../../../app/lib/desktop";
-import { readDenSettings, type DenExternalMcpPreset } from "../../../../app/lib/den";
+import { isDenSessionSnapshotCurrent, markFeatureUsed, readDenSettings, type DenExternalMcpConnection, type DenExternalMcpPreset } from "../../../../app/lib/den";
+import { getVerifiedDenIdentity } from "@/react-app/kernel/den-auth-context";
 import { providerSetupProblem } from "../../connections/connection-sign-in-problem";
-import type { OrgMcpConnectOptions } from "../../connections/use-org-mcp-connections";
-import { denConnectorSetupUrl } from "../../../../app/lib/den-dashboard-links";
+import type { OrgMcpConnectOptions, OrgMcpConnectionReady } from "../../connections/use-org-mcp-connections";
 import type { DenLibraryConnectionItem, DenLibraryPluginItem } from "../../../../app/lib/den-library";
 import {
   getMcpIdentityKey,
@@ -78,6 +81,9 @@ import { isDesktopRuntime, isWindowsPlatform } from "../../../../app/utils";
 import { t } from "../../../../i18n";
 import { Button } from "@/components/ui/button";
 import { CloudSignInBanner } from "@/react-app/domains/cloud/cloud-sign-in-banner";
+import { ModuleLibrary } from "@/react-app/kernel/modules/library";
+import { useModules } from "@/react-app/kernel/modules/runtime";
+import { PublicPart } from "@/react-app/kernel/modules/public-part";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ConfirmModal } from "../../../design-system/modals/confirm-modal";
@@ -114,6 +120,7 @@ import {
   libraryPluginFileFallbackDetailId,
   libraryPluginFileKind,
   libraryPluginFilePreferredDetailId,
+  parseSkillMarkdown,
   parseLibraryAgentDetailId,
   parseLibraryCommandDetailId,
   parseLibraryPluginFileDetailId,
@@ -124,6 +131,9 @@ import {
   type LibraryCommandItem,
 } from "../library";
 import {
+  audienceAccess,
+  canShareConnection,
+  connectionAudience,
   emptyLibraryAudience,
   isLibraryAudienceShared,
   libraryAudienceName,
@@ -135,12 +145,15 @@ import {
 } from "../library-sharing";
 import { ProviderIcon } from "../../../design-system/provider-icon";
 import { librarySignInBrand, type LibraryModelProvider } from "../library-models";
-import { seededConnectorDraft } from "../../session/surface/composer/connector-token";
+import { libraryChatDraft, pluginChat, type LibraryChat } from "../library-chat";
 import { useStartSeededChat } from "../../../shell/use-start-seeded-chat";
 import { libraryConnectorCues } from "../library-connector-cues";
 import { useLibraryCloud, type LibraryEditableSkill, type LibraryShareTarget } from "../use-library-cloud";
 import { AddLibraryItemPage } from "./add-library-item-page";
 import { LibraryAddControl } from "./library-add-control";
+import { AddConnector } from "./add-connector-dialog";
+import { connectorUrlKey, isManagedDesktop, reviewLocalConnectors, connectorReturnPath, CUSTOM_CONNECTOR, localConnectorDirectory, presetForConnector, readConnectorSetupMode } from "@/react-app/kernel/connector-setup";
+import { LibraryCategories, LibraryToolbar } from "./library-toolbar";
 import {
   catalogConnectionNeedsSignIn,
   connectorSummary,
@@ -150,13 +163,14 @@ import {
   LibraryConnectorSetupPage,
   type LibraryConnectorSetupInput,
 } from "./library-connector-pages";
+import { ConnectorPicker } from "./connector-picker";
 import { LibraryDeleteDialog } from "./library-delete-dialog";
 import { LibraryEditSkillPage, type LibrarySkillDraft } from "./library-edit-skill-page";
+import { ConnectorAccessBar, ConnectorAccessLabel, ConnectorAccessMenu, ConnectorLocalDialog, ConnectorSelectRow, type ConnectorPlace } from "./connector-access";
 import { LibraryRowMenu, type LibraryRowMenuAction } from "./library-row-menu";
 import { kindLabel, LibrarySharePage, targetsFor } from "./library-share-page";
 import {
-  openInDenLibraryUrl,
-  shouldShowOpenInDenAction,
+  denLibraryDestination,
   type DenLibraryTarget,
 } from "../open-in-den";
 
@@ -178,6 +192,7 @@ export type SkillItem = {
   origin?: "local" | "openwork-connect";
   marketplaceName?: string;
   pluginName?: string;
+  connectCapabilityName?: string;
 };
 
 const getSkillHiddenId = (skill: SkillItem) => `skill:${skill.name}`;
@@ -196,7 +211,7 @@ export type McpViewProps = {
   uninstallSkill?: (name: string) => void;
   removeCloudPlugin?: (pluginId: string) => void | Promise<unknown>;
   hasLocalPluginCopy?: (pluginId: string) => boolean;
-  readSkill?: (name: string) => Promise<{ content: string } | null>;
+  readSkill?: (name: string) => Promise<{ content: string; path?: string } | null>;
   readConfigFile?: (scope: "project" | "global") => Promise<OpencodeConfigFile | null>;
   mcpServers: McpServerEntry[];
   mcpStatus: string | null;
@@ -219,11 +234,18 @@ export type McpViewProps = {
   organizationName?: string | null;
   orgMcpError?: string | null;
   orgMcpConnectingId?: string | null;
+  beginConnectedAppReturn?: () => OrgMcpConnectionReady | undefined;
   connectOrgMcp?: (connectionId: string, options?: OrgMcpConnectOptions) => void;
   reconnectOrgMcp?: (connectionId: string, options?: OrgMcpConnectOptions) => void;
   orgMcpDisconnectingId?: string | null;
   disconnectOrgMcp?: (connectionId: string) => void;
   initialFilter?: ExtensionInventoryFilter;
+  initialAdd?: "connection" | "skill";
+  initialConnector?: string;
+
+  guidedConnectors?: boolean;
+  connectorAccess?: boolean;
+  extensionsPath?: string;
   onFilterChange?: (filter: ExtensionInventoryFilter) => void;
   initialState?: ExtensionInventoryState;
   onStateChange?: (state: ExtensionInventoryState, filter: ExtensionInventoryFilter) => void;
@@ -238,6 +260,7 @@ export type McpViewProps = {
   headerActionsTarget?: HTMLDivElement | null;
   pluginsContent?: ReactNode;
   onOpenCloudAccount?: () => void;
+  onSignInForConnector?: (returnPath: string) => void;
   opencodeImport?: OpencodeConnectionsImportSource;
   libraryModels?: LibraryModelsSource;
 };
@@ -414,29 +437,61 @@ function resolveExtensionDetailTarget(
 
 type LibraryScreen =
   | { kind: "list" }
-  | { kind: "create"; addKind: LibraryAuthorableKind }
+  | { kind: "create"; addKind: LibraryAuthorableKind; fromCatalog?: boolean }
   | { kind: "catalog" }
-  | { kind: "connector-setup"; preset: DenExternalMcpPreset }
+  | { kind: "connector-setup"; preset: DenExternalMcpPreset; from: "list" | "catalog" }
   | { kind: "share"; pluginId: string }
+  | { kind: "share-local"; draft: CreateLibraryItemInput; scope: string; copyId?: string }
+  | { kind: "connector-access"; rows: ConnectorAccessRow[] }
   | { kind: "edit"; skill: LibraryEditableSkill };
 
-export function McpView(props: McpViewProps) {
+type ConnectorAccessRow = {
+  key: string;
+  name: string;
+  local: boolean;
+  audience: LibraryAudience | null;
+  preset?: DenExternalMcpPreset;
+  connection?: DenExternalMcpConnection;
+};
+
+function AccountScopedMcpView(props: McpViewProps) {
+  const { baseUrl, activeOrganization, user } = useCloudSession();
+  const { verifiedIdentity } = useDenAuth();
+  const scope = JSON.stringify([baseUrl, activeOrganization?.id, user?.id, verifiedIdentity?.principalId,
+    verifiedIdentity?.organizationId, props.allowManageExtensions, props.connectorAccess]);
+  return (
+    <PublicPart path="library.accountView" value={{}}>
+      <McpView key={scope} {...props} />
+    </PublicPart>
+  );
+}
+
+function McpView(props: McpViewProps) {
   const cloudSession = useCloudSession();
   const denAuth = useDenAuth();
-  const denBaseUrl = readDenSettings().baseUrl;
+  const session = readDenSettings();
+  const denBaseUrl = session.baseUrl;
+  const organization = useOrganizationNavigation();
   const useRoutedDetail = typeof props.onDetailIdChange === "function";
   const [detailParent, setDetailParent] = useState<{ childId: string; plugin: CloudImportedPlugin } | null>(null);
   const [detailTarget, setDetailTarget] = useState<ExtensionDetailTarget | null>(null);
   const [mcpConnectFailure, setMcpConnectFailure] = useState<{ id: string; message: string } | null>(null);
   const [pendingPlugin, setPendingPlugin] = useState<CloudImportedPlugin | null>(null);
-  const [landingConnector, setLandingConnector] = useState<{ pluginId: string; name: string } | null>(null);
   const [detailSkillContent, setDetailSkillContent] = useState<string | null>(null);
   const [openworkUiMcpCommand, setOpenworkUiMcpCommand] = useState<string[] | null>(null);
   const [openworkUiMcpEnvironment, setOpenworkUiMcpEnvironment] = useState<Record<string, string> | null>(null);
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<ExtensionInventoryFilter>(primaryLibraryFilter(props.initialFilter));
   const [onlyNeedsSignIn, setOnlyNeedsSignIn] = useState(props.initialState === "needs_signin");
-  const [screen, setScreen] = useState<LibraryScreen>({ kind: "list" });
+  const [connectorQuery, setConnectorQuery] = useState("");
+  const [screen, setScreen] = useState<LibraryScreen>(() => {
+    if (props.initialAdd === "connection" && props.initialConnector === CUSTOM_CONNECTOR) return { kind: "create", addKind: "mcp", fromCatalog: true };
+    if (props.initialAdd === "connection") return { kind: "catalog" };
+    if (props.initialAdd === "skill") return { kind: "create", addKind: "skill" };
+    return { kind: "list" };
+  });
+  const connectionScreenRef = useRef(screen);
+  connectionScreenRef.current = screen;
   const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
   const [, setExtensionStateVersion] = useState(0);
 
@@ -509,22 +564,34 @@ export function McpView(props: McpViewProps) {
   const detailOrgMcpItem = activeTarget?.kind === "org-mcp" ? activeTarget.item : null;
   const detailPresentation = useRoutedDetail ? "page" : "dialog";
   const openInDenAction = (target: DenLibraryTarget): ReactNode => {
-    if (!shouldShowOpenInDenAction(denBaseUrl, cloudSession.isSignedIn, target)) return null;
-    const url = openInDenLibraryUrl(denBaseUrl, target);
-    if (!url) return null;
+    if (!cloudSession.isSignedIn || !denBaseUrl.trim()) return null;
+    const destination = denLibraryDestination(target);
+    if (!destination) return null;
+    const admin = organization?.allowed(destination.admin) ? organization : null;
+    const navigate = () => admin
+      ? admin.open(destination.admin)
+      : void openDesktopUrl(new URL(destination.library, denBaseUrl).toString());
     return (
-      <Button
-        variant="outline"
-        size="sm"
-        className="w-fit"
-        onClick={() => void openDesktopUrl(url)}
-      >
-        {t("extensions.open_in_den")}
-        <ArrowUpRight size={13} />
-      </Button>
+      <PublicPart path="library.detail.openInDen" value={{ label: admin ? t("extensions.open_in_admin") : t("extensions.open_in_den"), Icon: admin ? Settings2 : ArrowUpRight }}>
+        {({ label, Icon }) => detailPresentation === "page" ? (
+          <DropdownMenuItem onClick={navigate}><Icon />{label}</DropdownMenuItem>
+        ) : (
+          <Button
+            variant="outline"
+            size="sm"
+            className="w-fit"
+            onClick={navigate}
+          >
+            {label}
+            <Icon size={13} />
+          </Button>
+        )}
+      </PublicPart>
     );
   };
   const setInventoryFilter = (nextFilter: ExtensionInventoryFilter) => {
+    if (screen.kind === "catalog") setScreen({ kind: "list" });
+    setOnlyNeedsSignIn(false);
     setFilter(nextFilter);
     props.onFilterChange?.(nextFilter);
   };
@@ -542,6 +609,12 @@ export function McpView(props: McpViewProps) {
     enabled: canLoadConnectorPresets,
     staleTime: 10 * 60_000,
     queryFn: () => cloudSession.client.listMcpConnectionPresets(activeOrganizationId),
+  });
+  const accountConnectionsKey = ["library-account-connections", cloudSession.baseUrl, activeOrganizationId, denAuth.verifiedIdentity?.principalId];
+  const accountConnectionsQuery = useQuery({
+    queryKey: accountConnectionsKey,
+    enabled: props.connectorAccess === true && canLoadConnectorPresets,
+    queryFn: () => cloudSession.client.listMcpConnections(activeOrganizationId),
   });
   const connectorPresets = useMemo(
     () => (libraryCloudSignedIn && activeOrganizationId ? connectorPresetsQuery.data ?? [] : []),
@@ -571,9 +644,7 @@ export function McpView(props: McpViewProps) {
   const openProviderSettings = (url: string) => {
     void openDesktopUrl(url);
   };
-  const canManageCloudConnections = denAuth.isSignedIn
-    && identity?.organizationId === activeOrganizationId
-    && isConnectAdminRole(organizationRole.data);
+  const verifiedOrganization = denAuth.isSignedIn && identity?.organizationId === activeOrganizationId;
   const connectorCues = useMemo(() => libraryConnectorCues(connectorPresets), [connectorPresets]);
   const libraryAddOptions = {
     cloudSignedIn: libraryCloudSignedIn && Boolean(activeOrganizationId) && denAuth.status !== "unavailable",
@@ -594,31 +665,64 @@ export function McpView(props: McpViewProps) {
           : undefined;
   const addDisabledReason = cloudIssue ?? (!props.createLibraryItem ? t("extensions.cloud_unavailable") : undefined);
   const signedOut = !libraryCloudSignedIn && denAuth.status !== "checking";
-  const addControl = signedOut ? null : (
-    <LibraryAddControl
-      kinds={libraryAddKindsForFilter("all")}
-      connectorCues={connectorCues}
-      variant="default"
-      pending={denAuth.status === "checking"}
-      disabledReason={addDisabledReason}
-      label={t("extensions.add_to_library")}
-      onSelect={(kind) => handleAddKind(kind)}
-    />
+  const [selectedAccess, setSelectedAccess] = useState<ReadonlySet<string>>(new Set());
+  const [savingAccess, setSavingAccess] = useState<readonly string[]>([]);
+  const [localOnly, setLocalOnly] = useState<ConnectorAccessRow | null>(null);
+  const [shareAll, setShareAll] = useState<ConnectorAccessRow[]>([]);
+  const [addingConnector, setAddingConnector] = useState(false);
+  const signInForConnector = (connector?: string) =>
+    props.onSignInForConnector?.(connectorReturnPath(props.extensionsPath ?? "/extensions", connector));
+  const offersConnectors = signedOut && props.onSignInForConnector && props.allowManageExtensions;
+  const startAddingConnector = () => {
+    if (readConnectorSetupMode(signedOut) === "choose") setAddingConnector(true);
+    else signInForConnector();
+  };
+  const addControl = signedOut || props.guidedConnectors ? null : (
+    <PublicPart path="library.add" value={{
+      label: t("extensions.add_to_library"), disabled: Boolean(addDisabledReason), pending: denAuth.status === "checking",
+    }}>
+      {({ label, pending }) => (
+        <LibraryAddControl
+          kinds={libraryAddKindsForFilter("all")}
+          connectorCues={connectorCues}
+          variant="default"
+          pending={pending}
+          disabledReason={addDisabledReason}
+          label={label}
+          onSelect={(kind) => handleAddKind(kind)}
+        />
+      )}
+    </PublicPart>
   );
   const libraryCloud = useLibraryCloud({
     client: cloudSession.client,
-    baseUrl: cloudSession.baseUrl,
+    baseUrl: props.guidedConnectors ? JSON.stringify([cloudSession.baseUrl, identity?.principalId]) : cloudSession.baseUrl,
     organizationId: activeOrganizationId,
     enabled: libraryAddOptions.cloudSignedIn,
   });
   const libraryDirectory = libraryCloud.directory;
+  const canManageCloudConnections = verifiedOrganization && isConnectAdminRole(organizationRole.data);
+  if (shareAll.length && !canManageCloudConnections) setShareAll([]);
+  const guided = props.guidedConnectors && libraryAddOptions.cloudSignedIn;
+  const nativeSections = useModules().modules.some(item => item.permissions.includes("library.add"));
+  const canSetUp = verifiedOrganization && (libraryDirectory?.canSetUpConnectors ?? isConnectAdminRole(organizationRole.data));
+  const canRequest = Boolean(guided && verifiedOrganization && identity?.principalId && !canSetUp);
+  const memberRequests = useConnectorRequests(cloudSession.client, cloudSession.baseUrl, activeOrganizationId, identity?.principalId, canRequest);
+  const discoveryAccess = guided ? {
+    canSetUp,
+    canAddPersonal: verifiedOrganization && props.allowManageExtensions && Boolean(props.createLibraryItem),
+    request: {
+      baseUrl: denBaseUrl,
+      scope: { baseUrl: cloudSession.baseUrl, organizationId: activeOrganizationId, principalId: identity?.principalId, canRequest },
+      organization: cloudSession.activeOrganization?.name ?? props.organizationName ?? "your organization",
+      ownerName: libraryDirectory?.ownerName,
+      requests: memberRequests,
+    },
+  } : undefined;
   const startSeededChat = useStartSeededChat();
-  const chatWith = (chips: { skills?: string[]; connectors?: string[] }) => {
-    const draft = [
-      ...(chips.skills ?? []).map((name) => `[skill ${name}]`),
-      ...(chips.connectors ?? []).map((name) => seededConnectorDraft({ connector: name, prompt: "" }).trim()),
-    ].join(" ");
-    return draft ? () => startSeededChat(`${draft} `) : undefined;
+  const chatWith = (chat: LibraryChat) => {
+    const draft = libraryChatDraft(chat);
+    return draft || chat.agent ? () => startSeededChat(draft, chat.agent) : undefined;
   };
   const shareOwned = (pluginId: string | undefined) =>
     pluginId && libraryCloud.ownedPluginIds.has(pluginId) && libraryCloud.pluginById.has(pluginId)
@@ -643,16 +747,43 @@ export function McpView(props: McpViewProps) {
       setScreen({ kind: "catalog" });
       return;
     }
-    setScreen({ kind: "create", addKind: action.kind });
+    setScreen({ kind: "create", addKind: action.kind, fromCatalog: Boolean(guided && screen.kind === "catalog") });
   };
 
-  const finishCreate = (pluginId: string, created: { name: string; description: string; connector?: boolean }) => {
-    setScreen({ kind: "list" });
-    setFilter("all");
+  const beginConnectorHandoff = () => {
+    const handoff = guided ? props.beginConnectedAppReturn?.() : undefined;
+    if (!handoff) return null;
+    let owner = screen;
+    const isCurrent = () => connectionScreenRef.current === owner && handoff.isCurrent();
+    return {
+      onReady: {
+        isCurrent,
+        complete: connection => { if (isCurrent()) handoff.complete(connection); },
+      } satisfies OrgMcpConnectionReady,
+      showCreated: () => {
+        if (!isCurrent()) return;
+        owner = { kind: "list" };
+        connectionScreenRef.current = owner;
+        setScreen(owner);
+      },
+    };
+  };
+
+  const finishCreate = (pluginId: string, created: { name: string; description: string; connector?: boolean }, handoff?: ReturnType<typeof beginConnectorHandoff>) => {
+    if (handoff) handoff.showCreated();
+    else setScreen({ kind: "list" });
+    if (created.connector && props.connectorAccess && canLoadConnectorPresets) void accountConnectionsQuery.refetch();
     refreshLibrary();
-    if (created.connector) props.onRefresh?.();
-    openOwnedPlugin({ id: pluginId, name: created.name, description: created.description || null });
-    if (created.connector) setLandingConnector({ pluginId, name: created.name });
+    if (!handoff) {
+      if (created.connector) {
+        setSearch("");
+        setOnlyNeedsSignIn(false);
+        setFilter("connection");
+      } else {
+        setFilter(filter === "plugin" ? "plugin" : "skill");
+        openOwnedPlugin({ id: pluginId, name: created.name, description: created.description || null });
+      }
+    }
     toast.undo(t("extensions.toast_added_title"), {
       detail: t("extensions.toast_added_detail"),
       undo: { label: t("extensions.toast_share_action"), onClick: () => setScreen({ kind: "share", pluginId }) },
@@ -664,17 +795,32 @@ export function McpView(props: McpViewProps) {
     toast.error(cause instanceof Error && cause.message.trim() ? cause.message : t("common.something_went_wrong"));
   };
 
-  const startConnectionSignIn = (connectionId: string) => {
+  const connectExisting = (connectionId: string) => {
+    props.connectOrgMcp?.(connectionId, { onReady: beginConnectorHandoff()?.onReady });
+  };
+
+  const startConnectionSignIn = (connectionId: string, options?: OrgMcpConnectOptions) => {
+    if (guided && props.connectOrgMcp) {
+      if (options) props.connectOrgMcp(connectionId, options);
+      else connectExisting(connectionId);
+      return;
+    }
     void cloudSession.client.startMcpConnectionConnect(activeOrganizationId, connectionId)
       .then((start) => (start.authorizeUrl ? openDesktopUrl(start.authorizeUrl) : undefined))
       .catch(reportSignInFailure);
   };
 
-  const signInToCreatedConnection = (name: string, url: string) => {
+  const signInToCreatedConnection = (name: string, url: string, options: OrgMcpConnectOptions) => {
+    const knownIds = new Set(libraryCloud.items.filter(item => item.type === "connection").map(item => item.id));
     void cloudSession.client.listMeLibraryItems(activeOrganizationId)
       .then((items) => {
-        const connection = items.find((item) => item.type === "connection" && (item.url === url || item.name === name));
-        if (connection) startConnectionSignIn(connection.id);
+        const matches = items.filter(item => item.type === "connection" && (guided
+          ? item.url === url && !knownIds.has(item.id)
+          : item.url === url || item.name === name));
+        if (matches[0] && (!guided || matches.length === 1)) {
+          if (options.verifyOnly && !options.onReady) void checkAgain(matches[0].id);
+          else startConnectionSignIn(matches[0].id, options);
+        }
       })
       .catch(reportSignInFailure);
   };
@@ -686,9 +832,10 @@ export function McpView(props: McpViewProps) {
     return props.createLibraryItem(kind, input);
   };
 
-  const addsPersonalConnection = libraryAddOptions.cloudSignedIn && !canManageCloudConnections;
+  const canConfigureConnectors = discoveryAccess?.canSetUp ?? canManageCloudConnections;
+  const addsPersonalConnection = libraryAddOptions.cloudSignedIn && !canConfigureConnectors;
 
-  const createPersonalConnection = async (input: CreateLibraryItemInput) => {
+  const createPersonalConnection = async (input: CreateLibraryItemInput, handoff: ReturnType<typeof beginConnectorHandoff>) => {
     const authType = input.connection?.authType === "none" ? "none" : "oauth";
     const name = input.name.trim();
     const connectionId = await cloudSession.client.createPersonalMcpConnection(activeOrganizationId, {
@@ -696,35 +843,129 @@ export function McpView(props: McpViewProps) {
       url: input.instructions.trim(),
       authType,
     });
-    setScreen({ kind: "list" });
-    setFilter("all");
+    if (handoff) handoff.showCreated();
+    else {
+      setScreen({ kind: "list" });
+      setFilter("connection");
+    }
     refreshLibrary();
     toast.success(t("extensions.toast_added_title"), { description: t("extensions.toast_added_detail") });
-    if (authType === "oauth") {
-      if (props.connectOrgMcp) props.connectOrgMcp(connectionId);
-      else startConnectionSignIn(connectionId);
+    if (authType === "none" && !handoff) void checkAgain(connectionId);
+    else {
+      const options = { onReady: handoff?.onReady ?? null, verifyOnly: authType === "none" };
+      if (props.connectOrgMcp) props.connectOrgMcp(connectionId, options);
+      else if (authType === "oauth") startConnectionSignIn(connectionId);
     }
     return name;
   };
 
+  const accessOrganization = cloudSession.activeOrganization?.name ?? props.organizationName ?? "";
+  const accountUnchanged = () => {
+    const current = getVerifiedDenIdentity();
+    return verifiedOrganization && current?.principalId === identity?.principalId
+      && current?.organizationId === activeOrganizationId && session.activeOrgId?.trim() === activeOrganizationId
+      && isDenSessionSnapshotCurrent(session);
+  };
+  const refreshAccess = async () => {
+    if (connectorAccessOn) await accountConnectionsQuery.refetch();
+    refreshLibrary();
+  };
+  const saveAccess = async (targets: readonly ConnectorAccessRow[], audience: LibraryAudience) => {
+    const ownerId = libraryDirectory?.currentMemberId;
+    if (savingAccess.length || !ownerId || !accountUnchanged() || !discoveryAccess?.canAddPersonal
+      || (audience.orgWide && !canManageCloudConnections)) return;
+    setSavingAccess(targets.map((row) => row.key));
+    const failed: ConnectorAccessRow[] = [];
+    const signIns: string[] = [];
+    try {
+      const existing = targets.some((row) => !row.connection) ? await cloudSession.client.listMcpConnections(activeOrganizationId) : [];
+      for (const row of targets) {
+        try {
+          if (!accountUnchanged()) break;
+          const url = connectorUrlKey(row.preset?.url);
+          const match = row.connection ?? (url ? existing.find((item) => connectorUrlKey(item.url) === url) : undefined);
+          if (match && !canShareConnection(match)) throw new Error("Someone else manages this connector.");
+          if (!match && !row.preset) throw new Error("This connector only works on this computer.");
+          const id = match?.id ?? (row.preset ? await cloudSession.client.createPersonalMcpConnection(activeOrganizationId, {
+            name: row.preset.displayName, url: row.preset.url, authType: row.preset.authType === "none" ? "none" : "oauth",
+          }) : "");
+          if (!accountUnchanged()) break;
+          await cloudSession.client.setMcpConnectionAccess(activeOrganizationId, id, audienceAccess(audience, ownerId));
+          if (!match && row.preset?.authType === "oauth") signIns.push(id);
+        } catch {
+          failed.push(row);
+        }
+      }
+      if (connectorAccessOn) markFeatureUsed("localConnectorSharing");
+    } catch {
+      failed.push(...targets);
+    }
+    if (accountUnchanged()) await refreshAccess().catch(() => undefined);
+    setSavingAccess([]);
+    if (!accountUnchanged()) return;
+    setSelectedAccess(new Set(targets.length > 1 ? failed.map((row) => row.key) : []));
+    const saved = targets.length - failed.length;
+    if (failed.length) toast.error(t("extensions.access_failed", { names: failed.map((row) => row.name).join(", ") }));
+    if (saved) toast.success(targets.length === 1 && targets[0]
+      ? isLibraryAudienceShared(audience)
+        ? t("extensions.access_shared_with", { name: targets[0].name, audience: libraryAudienceName(audience) })
+        : t("extensions.access_only_you", { name: targets[0].name })
+      : t("extensions.access_changed", { count: String(saved) }));
+    if (signIns.length === 1 && signIns[0]) {
+      if (props.connectOrgMcp) props.connectOrgMcp(signIns[0], { onReady: null, verifyOnly: false });
+      else startConnectionSignIn(signIns[0]);
+    }
+  };
+  const keepOnComputer = async (row: ConnectorAccessRow) => {
+    setLocalOnly(null);
+    if (!row.connection || savingAccess.length || !accountUnchanged()) return;
+    setSavingAccess([row.key]);
+    try {
+      await cloudSession.client.deleteMcpConnection(activeOrganizationId, row.connection.id);
+      toast.success(t("extensions.access_saved_local", { name: row.name }));
+    } catch (cause) {
+      toast.error(cause instanceof Error && cause.message.trim() ? cause.message : t("extensions.access_failed", { names: row.name }));
+    }
+    await refreshAccess().catch(() => undefined);
+    setSavingAccess([]);
+  };
+  const pickAccess = (targets: ConnectorAccessRow[], place: ConnectorPlace) => {
+    if (place === "shared") setScreen({ kind: "connector-access", rows: targets });
+    else if (place === "computer") setLocalOnly(targets[0] ?? null);
+    else if (place === "everyone") setShareAll(targets);
+    else void saveAccess(targets, emptyLibraryAudience);
+  };
+
   const handleCreateLibraryItem = async (kind: LibraryAuthorableKind, input: CreateLibraryItemInput) => {
+    const handoff = kind === "mcp" ? beginConnectorHandoff() : null;
     if (kind === "mcp" && addsPersonalConnection) {
-      await createPersonalConnection(input);
+      await createPersonalConnection(input, handoff);
       return;
     }
     const pluginId = await createLibraryItem(kind, input);
-    finishCreate(pluginId, { name: input.name.trim(), description: input.description.trim(), connector: kind === "mcp" });
-    if (kind === "mcp" && input.connection?.authType === "oauth") {
-      signInToCreatedConnection(input.name.trim(), input.instructions.trim());
+    finishCreate(pluginId, { name: input.name.trim(), description: input.description.trim(), connector: kind === "mcp" }, handoff);
+    if (kind === "mcp" && (input.connection?.authType === "oauth" || input.connection?.authType === "none" || handoff)) {
+      signInToCreatedConnection(input.name.trim(), input.instructions.trim(), { onReady: handoff?.onReady ?? null, verifyOnly: input.connection?.authType !== "oauth" });
     }
   };
 
   const handleConnectorSetup = async (preset: DenExternalMcpPreset, input: LibraryConnectorSetupInput) => {
+    if (guided && (needsAccessRequest(preset, discoveryAccess) || suitePresets.some(suite => suite.presetId === preset.presetId))) {
+      throw new Error(t("extensions.connector_org_app_locked_reason", { name: preset.displayName }));
+    }
+    const handoff = beginConnectorHandoff();
+    if (guided && addsPersonalConnection) {
+      await createPersonalConnection({
+        name: preset.displayName, description: connectorSummary(preset), instructions: preset.url,
+        connection: { authType: preset.authType, credentialMode: "per_member", apiKey: "", useOAuthClient: false, oauthClientId: "", oauthClientSecret: "" },
+      }, handoff);
+      return;
+    }
     const pluginId = await createLibraryItem("mcp", {
       name: preset.displayName,
       description: connectorSummary(preset),
       instructions: preset.url,
-      connection: canManageCloudConnections
+      connection: canConfigureConnectors
         ? {
           authType: preset.authType,
           credentialMode: "per_member",
@@ -735,8 +976,10 @@ export function McpView(props: McpViewProps) {
         }
         : undefined,
     });
-    finishCreate(pluginId, { name: preset.displayName, description: connectorSummary(preset), connector: true });
-    if (preset.authType === "oauth") signInToCreatedConnection(preset.displayName, preset.url);
+    finishCreate(pluginId, { name: preset.displayName, description: connectorSummary(preset), connector: true }, handoff);
+    if (preset.authType === "oauth" || preset.authType === "none" || handoff) {
+      signInToCreatedConnection(preset.displayName, preset.url, { onReady: handoff?.onReady ?? null, verifyOnly: preset.authType !== "oauth" });
+    }
   };
 
   const connectionItemForPlugin = (pluginName: string) => orgMcpItems
@@ -766,7 +1009,7 @@ export function McpView(props: McpViewProps) {
     props.onDetailIdChange?.(`plugin:${plugin.id}`);
   };
 
-  const shareWith = async (plugin: DenLibraryPluginItem, targets: LibraryShareTarget[], audience: LibraryAudience) => {
+  const shareWith = async (plugin: Pick<DenLibraryPluginItem, "id" | "name">, targets: LibraryShareTarget[], audience: LibraryAudience) => {
     const previous = libraryCloud.audienceFor(plugin.id);
     await libraryCloud.setAudience(plugin.id, targets);
     setScreen({ kind: "list" });
@@ -873,7 +1116,6 @@ export function McpView(props: McpViewProps) {
     setDetailTarget(null);
     setDetailParent(null);
     setPendingPlugin(null);
-    setLandingConnector(null);
     setDetailSkillContent(null);
     setMcpConnectFailure(null);
     setFilter(nextFilter);
@@ -901,10 +1143,10 @@ export function McpView(props: McpViewProps) {
   };
 
   const openPluginFile = (plugin: CloudImportedPlugin, file: CloudImportedPluginFile) => {
-    const preferred = libraryPluginFilePreferredDetailId(file);
+    const preferred = file.agentId ? null : libraryPluginFilePreferredDetailId(file);
     if (preferred) {
       const resolved = resolveExtensionDetailTarget(preferred, libraryDetailLists);
-      if (resolved) {
+      if (resolved && (resolved.kind !== "skill" || resolved.skill.connectCapabilityName === file.connectCapabilityName)) {
         openDetail(resolved, plugin);
         return;
       }
@@ -952,22 +1194,6 @@ export function McpView(props: McpViewProps) {
     pendingPlugin,
     orgMcpItems,
   ]);
-
-  useEffect(() => {
-    if (!landingConnector) return;
-    const elsewhere = activeTarget !== null && !(activeTarget.kind === "plugin" && activeTarget.plugin.pluginId === landingConnector.pluginId);
-    if (elsewhere) {
-      setLandingConnector(null);
-      return;
-    }
-    const item = orgMcpItems
-      .filter(isOrgMcpConnectionItem)
-      .find((entry) => connectionPluginName(entry.name) === landingConnector.name.toLowerCase());
-    if (!item) return;
-    setLandingConnector(null);
-    setPendingPlugin(null);
-    openDetail({ kind: "org-mcp", item });
-  }, [landingConnector, activeTarget, orgMcpItems]);
 
   useEffect(() => {
     if (!pendingPlugin) return;
@@ -1201,6 +1427,62 @@ export function McpView(props: McpViewProps) {
     }
   };
 
+  const shareScope = JSON.stringify([denBaseUrl, activeOrganizationId, identity?.principalId]);
+  const shareSkill = (skill: SkillItem) => {
+    if (skill.origin === "openwork-connect") {
+      return shareOwned(installedPlugins.find(plugin => plugin.files.some(file => file.path === skill.path))?.pluginId);
+    }
+    if (!props.allowManageExtensions || addDisabledReason || !verifiedOrganization || !libraryDirectory || (!skill.content && !props.readSkill)) return undefined;
+    return async () => {
+      try {
+        const result = skill.content ? skill : await props.readSkill?.(skill.name);
+        if (!result?.content || (result.path && result.path !== skill.path)) throw new Error(t("skills.failed_to_load"));
+        const parsed = parseSkillMarkdown(result.content);
+        if (!parsed.body) throw new Error(t("extensions.add_instructions_required"));
+        setScreen({ kind: "share-local", scope: shareScope, draft: {
+          name: skill.name, description: skill.description || parsed.description || skill.name, instructions: parsed.body, orgWide: false,
+        } });
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : t("skills.failed_to_load"));
+      }
+    };
+  };
+  const shareConnection = (item: ExtensionItem) => {
+    const connection = item.orgMcpConnection;
+    if (!connection) return undefined;
+    const own = [...libraryCloud.pluginById.values()].filter(plugin => libraryCloud.ownedPluginIds.has(plugin.id)
+      && libraryCloudItemTaxonomy(plugin.componentKinds, plugin.componentCount) === "connection"
+      && plugin.name.toLowerCase() === connectionPluginName(item.name));
+    if (own.length === 1 && libraryCloud.items.some(row => row.type === "connection" && row.id === connection.id && row.edges.some(edge => edge.kind === "mine"))) {
+      return shareOwned(own[0]?.id);
+    }
+    if (!discoveryAccess?.canAddPersonal || !libraryDirectory?.currentMemberId || !connection.access || !canShareConnection(connection)) return undefined;
+    const audience = connectionAudience(connection.access, libraryDirectory);
+    return () => pickAccess([{ key: item.id, name: item.name, local: false, connection, audience }], "shared");
+  };
+  const copyLibraryLink = (target: DenLibraryTarget) => {
+    const destination = cloudSession.isSignedIn && denBaseUrl.trim() && denLibraryDestination(target);
+    const url = destination && new URL(destination.library, denBaseUrl).toString();
+    return url ? async () => {
+      try {
+        await navigator.clipboard.writeText(url);
+        toast.success(t("agents.artifact_link_copied"));
+      } catch {
+        toast.error(t("common.something_went_wrong"));
+      }
+    } : undefined;
+  };
+  const itemMenu = (name: string, target: ExtensionDetailTarget, onShare?: () => void, link?: DenLibraryTarget) => (
+    <PublicPart path="library.inventory.entry.options" value={{ canShare: Boolean(onShare) }}>
+      <LibraryRowMenu name={name} readOnly canEdit={false} canDuplicate={false} shared={false}
+        onAction={() => openDetail(target)} onShare={onShare} onCopyLink={link && !onShare ? copyLibraryLink(link) : undefined} />
+    </PublicPart>
+  );
+  const accessRows = new Map<string, ConnectorAccessRow>();
+  const shareAccess = (key: string) => () => {
+    const row = accessRows.get(key);
+    if (row) pickAccess([row], "shared");
+  };
   const matchingParentPlugins = activeTarget && activeTarget.kind !== "plugin"
     ? installedPlugins.filter((plugin) => plugin.files.some((file) =>
       libraryPluginFilePreferredDetailId(file) === extensionDetailIdForTarget(activeTarget)))
@@ -1216,7 +1498,7 @@ export function McpView(props: McpViewProps) {
     : detailConnectMcp || detailOrgMcpItem || detailServer ? "connection"
     : "all";
   const detailBreadcrumbs: LibraryBreadcrumb[] = [
-    { label: t("extensions.title"), onClick: () => closeDetailToFilter("all") },
+    { label: t("extensions.title"), onClick: () => closeDetailToFilter("connection") },
     ...(parentPlugin
       ? [{ label: parentPlugin.name, onClick: () => openDetail({ kind: "plugin", plugin: parentPlugin }) }]
       : detailCategory !== "all"
@@ -1224,7 +1506,7 @@ export function McpView(props: McpViewProps) {
         : []),
   ];
 
-  const detailPanels = (
+  const detailPanels = () => (
     <>
       {detailEntry ? (() => {
         const extensionConfigSlot = props.configSlotForEntry?.(detailEntry) ?? null;
@@ -1321,7 +1603,7 @@ export function McpView(props: McpViewProps) {
             triggerHint={t("extensions.detail_triggers_skill_hint")}
             openFileLabel={t("extensions.detail_open_skill")}
             contentPreview={detailSkillContent ?? undefined}
-            configSlot={openInDenAction({ id: detailSkill.path })}
+            managementAction={openInDenAction({ id: detailSkill.path })}
             onReveal={detailSkill.path && detailSkill.origin !== "openwork-connect" ? () => {
               void revealDesktopItemInDir(detailSkill.path);
             } : undefined}
@@ -1329,7 +1611,8 @@ export function McpView(props: McpViewProps) {
               props.uninstallSkill?.(detailSkill.name);
               closeDetail();
             } : undefined}
-            onChat={chatWith({ skills: [detailSkill.name] })}
+            onShare={shareSkill(detailSkill)}
+            onChat={chatWith({ skills: [detailSkill] })}
             onHide={() => setOpenWorkExtensionHidden(getSkillHiddenId(detailSkill), true)}
             onShow={() => setOpenWorkExtensionHidden(getSkillHiddenId(detailSkill), false)}
           />
@@ -1416,7 +1699,7 @@ export function McpView(props: McpViewProps) {
           ]}
           showEnablementCard
           onChat={chatWith({ connectors: [detailConnectMcp.name] })}
-          configSlot={openInDenAction({ id: detailConnectMcp.id ?? detailConnectMcp.name })}
+          managementAction={openInDenAction({ id: detailConnectMcp.id ?? detailConnectMcp.name })}
         />
       ) : null}
 
@@ -1440,8 +1723,9 @@ export function McpView(props: McpViewProps) {
             disconnectedLabel={friendlyStatus(status)}
             sourceLabel={localServerSourceLabel(detailServer)}
             errorInfo={readMcpErrorInfo(props.mcpStatuses[detailServer.name])}
-            oauth={supportsOauth(detailServer)}
+            oauth={Boolean(detailServer.managedOAuth || detailServer.config.oauth || status === "needs_auth")}
             showEnablementCard={false}
+            onShare={accessRows.has(`server:${detailServer.name}`) ? shareAccess(`server:${detailServer.name}`) : undefined}
             onChat={chatWith({ connectors: [displayName(detailServer.name)] })}
             configSlot={(
               <McpConfiguredServerDetails
@@ -1472,11 +1756,7 @@ export function McpView(props: McpViewProps) {
         const marketplaceName = detailPlugin.files.find((file) => file.marketplaceName)?.marketplaceName;
         const cloudItem = libraryCloud.pluginById.get(detailPlugin.pluginId);
         const pluginTaxonomy = cloudItem ? libraryCloudItemTaxonomy(cloudItem.componentKinds, cloudItem.componentCount) : "plugin";
-        const filesOfKind = (kind: string) => detailPlugin.files
-          .filter((file) => libraryPluginFileKind(file.objectType) === kind)
-          .map((file) => libraryPluginFileDisplayName(file));
-        const pluginSkills = filesOfKind("skill");
-        const pluginConnectors = filesOfKind("mcp");
+        const chat = pluginChat(detailPlugin.files, installedAgents);
         return (
           <ExtensionDetailModal
             open={!!detailPlugin}
@@ -1508,11 +1788,9 @@ export function McpView(props: McpViewProps) {
                 onOpen: () => openPluginFile(detailPlugin, file),
               };
             })}
-            configSlot={openInDenAction({ id: `marketplace:installed:${detailPlugin.pluginId}`, pluginId: detailPlugin.pluginId })}
-            onChat={chatWith({
-              skills: pluginSkills.length === 0 && pluginTaxonomy === "skill" ? [detailPlugin.name] : pluginSkills,
-              connectors: pluginConnectors,
-            })}
+            managementAction={openInDenAction({ id: `marketplace:installed:${detailPlugin.pluginId}`, pluginId: detailPlugin.pluginId })}
+            showEnablementCard={detailPresentation !== "page"}
+            onChat={chatWith(chat)}
             onShare={shareOwned(detailPlugin.pluginId)}
             onUninstall={props.removeCloudPlugin && props.hasLocalPluginCopy?.(detailPlugin.pluginId) ? () => {
               void props.removeCloudPlugin?.(detailPlugin.pluginId);
@@ -1528,6 +1806,11 @@ export function McpView(props: McpViewProps) {
       {detailPluginFile ? (() => {
         const { plugin, file } = detailPluginFile;
         const kind = libraryPluginFileKind(file.objectType);
+        const skill = kind === "skill" && file.skillOrigin === "openwork-connect"
+          ? installedSkills.find((item) => item.origin === "openwork-connect" && item.path === file.path)
+          : undefined;
+        const chat = pluginChat([file], installedAgents);
+        const agent = file.agentId ? installedAgents.find(item => item.name === file.agentId) : undefined;
         const taxonomy = kind === "skill" || kind === "command" || kind === "agent" || kind === "mcp" || kind === "app"
           ? kind
           : "plugin";
@@ -1539,23 +1822,19 @@ export function McpView(props: McpViewProps) {
             breadcrumbs={detailBreadcrumbs}
             backLabel={plugin.name}
             name={libraryPluginFileDisplayName(file)}
-            description={file.connectCapabilityName
-              ? `Provided by ${plugin.name}.`
-              : `From ${plugin.name}.`}
+            description={file.description ?? skill?.description ?? (file.connectCapabilityName ? `Provided by ${plugin.name}.` : `From ${plugin.name}.`)}
+            contentPreview={skill?.content ?? file.agentInstructions}
             taxonomy={taxonomy}
-            connected={true}
+            connected={kind !== "agent" || Boolean(chat.agent)}
+            disconnectedLabel={agent?.mode === "subagent" ? t("extensions.detail_subagent") : t("extensions.detail_agent_unavailable")}
             facts={[
               { label: t("extensions.detail_fact_plugin"), value: plugin.name },
               ...(file.marketplaceName
                 ? [{ label: t("extensions.detail_fact_collection"), value: file.marketplaceName }]
                 : []),
             ]}
-            configSlot={openInDenAction({ id: `marketplace:installed:${plugin.pluginId}`, pluginId: plugin.pluginId })}
-            onChat={kind === "skill"
-              ? chatWith({ skills: [libraryPluginFileDisplayName(file)] })
-              : kind === "mcp"
-                ? chatWith({ connectors: [libraryPluginFileDisplayName(file)] })
-                : undefined}
+            managementAction={openInDenAction({ id: `marketplace:installed:${plugin.pluginId}`, pluginId: plugin.pluginId })}
+            onChat={chatWith(chat)}
           />
         );
       })() : null}
@@ -1571,12 +1850,15 @@ export function McpView(props: McpViewProps) {
         const connectingBusy = props.orgMcpConnectingId === connection.id;
         const disconnectingBusy = props.orgMcpDisconnectingId === connection.id;
         const cloudConnection = libraryCloud.items.find((item) => item.type === "connection" && item.id === connection.id);
-        const addedBy = cloudConnection?.edges.find((edge) => edge.kind === "person");
-        const currentMember = libraryDirectory?.currentMemberId ?? null;
-        const addedByMe = Boolean(cloudConnection?.edges.some((edge) => edge.kind === "mine" || (edge.kind === "person" && edge.sharedById === currentMember)));
+        const addedByMe = connection.createdByYou ?? Boolean(cloudConnection?.edges.some((edge) => edge.kind === "mine"));
         const ownPlugin = [...libraryCloud.pluginById.values()].find((plugin) =>
           libraryCloud.ownedPluginIds.has(plugin.id) && plugin.name.toLowerCase() === connectionPluginName(detailOrgMcpItem.name));
+        const canCheck = Boolean(guided && canConfigureConnectors && recordedState === "Ready");
+        const copyLink = copyLibraryLink({ id: detailOrgMcpItem.id });
         const displayName = ownPlugin?.name ?? detailOrgMcpItem.name;
+        const audience = accessRows.get(detailOrgMcpItem.id)?.audience
+          ?? (libraryDirectory?.currentMemberId && connection.access && canShareConnection(connection)
+            ? connectionAudience(connection.access, libraryDirectory) : null);
         return (
           <ExtensionDetailModal
             open={true}
@@ -1585,7 +1867,8 @@ export function McpView(props: McpViewProps) {
             breadcrumbs={detailBreadcrumbs}
             backLabel={t("extensions.title")}
             name={displayName}
-            description={recordedState ? recordedConnectorNote(connection, recordedView) : (!ready && addedByMe ? ownPlugin?.description : null) ?? detailOrgMcpItem.description ?? orgMcpConnectionActionLabel(connection)}
+            iconSrc={guided ? onboardingConnectorLogo(displayName) : undefined}
+            description={recordedState === "Ready" ? "" : recordedState ? recordedConnectorNote(connection, recordedView) : (!ready && addedByMe ? ownPlugin?.description : null) ?? detailOrgMcpItem.description ?? orgMcpConnectionActionLabel(connection)}
             taxonomy="connection"
             connected={recordedState ? recordedState === "Ready" : ready}
             connectedLabel={recordedState ?? orgMcpConnectionActionLabel(connection)}
@@ -1600,39 +1883,53 @@ export function McpView(props: McpViewProps) {
             facts={[
               {
                 label: t("extensions.detail_fact_who"),
-                value: libraryConnectionAudience(cloudConnection?.edges ?? [], props.organizationName?.trim() || t("extensions.surface_cloud")),
+                value: audience ? libraryAudienceName(audience)
+                  : libraryConnectionAudience(cloudConnection?.edges ?? [], props.organizationName?.trim() || t("extensions.surface_cloud")),
               },
               {
                 label: t("extensions.detail_fact_whose_account"),
                 value: connection.credentialMode === "shared" ? t("extensions.detail_account_org") : connection.authType === "apikey" ? t("extensions.detail_account_your_key") : t("extensions.detail_account_yours"),
               },
-              ...(addedBy?.kind === "person" && addedBy.sharedByName
-                ? [{ label: t("extensions.detail_fact_added_by"), value: addedBy.sharedByName }]
+              ...(recordedState === "Ready" && connection.readiness ? [{ label: "Last checked", value: new Date(connection.readiness.checkedAt).toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" }) }] : []),
+              ...(connection.createdByName
+                ? [{ label: t("extensions.detail_fact_added_by"), value: connection.createdByName }]
                 : []),
             ]}
             connectLabel={orgMcpConnectionActionLabel(connection)}
             reconnectLabel={connection.authType === "apikey" && connection.credentialMode === "per_member" ? "Replace key" : t("mcp.org_connection_reconnect_action")}
-            onConnect={!ready && canAuthorize && props.connectOrgMcp ? () => props.connectOrgMcp?.(connection.id) : undefined}
+            onConnect={!ready && canAuthorize && props.connectOrgMcp ? () => connectExisting(connection.id) : undefined}
             onReconnect={ready && canAuthorize && props.reconnectOrgMcp ? () => props.reconnectOrgMcp?.(connection.id) : undefined}
             onUninstall={canDisconnect && props.disconnectOrgMcp ? () => props.disconnectOrgMcp?.(connection.id) : undefined}
             uninstallLabel={t("mcp.org_connection_disconnect_action")}
             onChat={chatWith({ connectors: [displayName] })}
-            onShare={shareOwned(ownPlugin?.id)}
+            onShare={accessRows.has(detailOrgMcpItem.id) ? shareAccess(detailOrgMcpItem.id) : shareConnection(detailOrgMcpItem)}
+            managementAction={openInDenAction({ id: detailOrgMcpItem.id })}
+            moreActions={copyLink || canCheck ? (
+              <PublicPart path="library.detail.options" value={{ canCheck }}>
+                {detailPresentation === "page" ? <>
+                  {copyLink && <PublicPart path="library.inventory.entry.menu.copyLink" value={{ label: t("file_actions.copy_link") }}>
+                    {({ label }) => <DropdownMenuItem onClick={copyLink}>{label}</DropdownMenuItem>}
+                  </PublicPart>}
+                  {canCheck && <PublicPart path="library.setup.verify" value={{ location: "detail", busy: false, disabled: false }}>
+                    <DropdownMenuItem onClick={() => void checkAgain(connection.id)}>Check again</DropdownMenuItem>
+                  </PublicPart>}
+                </> : <LibraryRowMenu name={displayName} detail readOnly canEdit={false} canDuplicate={false} shared={false}
+                  onCopyLink={copyLink} onCheck={canCheck ? () => void checkAgain(connection.id) : undefined} />}
+              </PublicPart>
+            ) : null}
             closeOnUninstall={false}
             showEnablementCard={false}
             configSlot={(
               <div className="flex flex-col gap-3">
-                <div className="flex flex-wrap gap-2">
-                  <span className="rounded-full border border-dls-border bg-dls-hover px-2 py-1 text-xs text-dls-secondary">{addedByMe ? t("extensions.detail_chip_added_by_you") : t("extensions.detail_chip_shared_by_org")}</span>
-                  <span className="rounded-full border border-dls-border bg-dls-hover px-2 py-1 text-xs text-dls-secondary">{connection.credentialMode === "shared" ? "Org account" : "Your account"}</span>
-                </div>
                 {providerSettings ? (
-                  <Button variant="outline" size="sm" className="w-fit" onClick={() => openProviderSettings(providerSettings.url)}>
-                    {providerSettings.label}
-                    <ArrowUpRight size={13} />
-                  </Button>
+                  <PublicPart path="library.setup.providerSettings" value={{}}>
+                    <Button variant="outline" size="sm" className="w-fit" onClick={() => openProviderSettings(providerSettings.url)}>
+                      {providerSettings.label}
+                      <ArrowUpRight size={13} />
+                    </Button>
+                  </PublicPart>
                 ) : null}
-                {openInDenAction({ id: detailOrgMcpItem.id })}
+                {ready && <ConnectionDeviceSettings connectionId={connection.id} />}
               </div>
             )}
           />
@@ -1666,18 +1963,31 @@ export function McpView(props: McpViewProps) {
   const addedConnectorUrls = new Set([
     ...cloudConnections.map((item) => item.url),
     ...orgMcpItems.flatMap((item) => (item.orgMcpConnection ? [item.orgMcpConnection.url] : [])),
-  ]);
+  ].filter(Boolean));
+  const nativeUrls = new Map<string, string>();
+  for (const connection of cloudConnections) {
+    if (connection.transport === "native") nativeUrls.set(connection.provider ?? connection.id, connection.url);
+  }
   const connectorSignInsByUrl = new Map<string, LibraryConnectorCatalogSignIn>();
   for (const item of orgMcpItems.filter(isOrgMcpConnectionItem)) {
     const connection = item.orgMcpConnection;
     const connectOrgMcp = props.connectOrgMcp;
     const problem = providerSetupProblem(connection);
-    if (!connectOrgMcp || connectorSignInsByUrl.has(connection.url)) continue;
-    if (!problem && !catalogConnectionNeedsSignIn(connection)) continue;
+    if (connection.nativeProviderKey || suitePresets.some(suite => suite.presetId === connection.id)) {
+      nativeUrls.set(connection.nativeProviderKey ?? connection.id, connection.url);
+    }
+    if (connectorSignInsByUrl.has(connection.url)) continue;
+    if (guided && (connection.setupRequired || connection.issuerReviewRequired || resolveExtensionInventoryGroup(item) === "needs_admin_setup")) {
+      connectorSignInsByUrl.set(connection.url, {
+        needsAdmin: true,
+        busy: false,
+        onSignIn: () => openDetail({ kind: "org-mcp", item }),
+      });
+      continue;
+    }
+    if (!connectOrgMcp || (!problem && !catalogConnectionNeedsSignIn(connection))) continue;
     connectorSignInsByUrl.set(connection.url, {
-      onSignIn: () => {
-        connectOrgMcp(connection.id);
-      },
+      onSignIn: () => connectExisting(connection.id),
       busy: props.orgMcpConnectingId === connection.id,
       ...(problem ? { problem: { reason: problem.reason, settings: problem.settings } } : {}),
       onOpenSettings: openProviderSettings,
@@ -1697,6 +2007,7 @@ export function McpView(props: McpViewProps) {
       key: getMcpIdentityKey(entry),
       section: "mac",
       taxonomy: taxonomyForDirectoryEntry(entry),
+      sortName: entry.name,
       searchText: `${entry.name} ${entry.description}`,
       node: (
         <ExtensionCard
@@ -1713,13 +2024,52 @@ export function McpView(props: McpViewProps) {
           disabledReason={disabledReason}
           disabled={props.busy}
           nextActionLabel={configured || disabledReason ? undefined : t("connect.row_action_connect")}
+          menu={itemMenu(entry.name, { kind: "entry", entry })}
           onClick={() => openDetail({ kind: "entry", entry })}
         />
       ),
     });
   }
 
+  const connectorAccessOn = props.connectorAccess === true && isDesktopRuntime() && !isManagedDesktop();
+  const accountConnections = connectorAccessOn && accountConnectionsQuery.isSuccess ? accountConnectionsQuery.data : null;
+  const canChangeAccess = Boolean(accountConnections && currentMemberId && discoveryAccess?.canAddPersonal);
+  const localConnectionIds = new Set<string>();
+  const localPresets = new Map(reviewLocalConnectors({ servers: localServers, presets: connectorPresets, connections: [] }).map((item) => [item.name, item.preset]));
+  const accessFor = (key: string) => {
+    const row = accessRows.get(key);
+    if (!row) return undefined;
+    const places: ConnectorPlace[] = [
+      ...(row.local && (!row.connection || !row.connection.requiredByCount) ? ["computer" as const] : []),
+      "me", "shared", ...(canManageCloudConnections ? ["everyone" as const] : []),
+    ];
+    return <ConnectorAccessMenu name={row.name} audience={row.audience} places={places} organization={accessOrganization}
+      busy={savingAccess.includes(key)} onPick={(place) => pickAccess([row], place)} />;
+  };
+  const selectable = (key: string, node: ReactNode) => {
+    const row = accessRows.get(key);
+    if (!row) return node;
+    return (
+      <ConnectorSelectRow name={row.name} selected={selectedAccess.has(key)} active={selectedAccess.size > 0} disabled={savingAccess.length > 0}
+        onToggle={(checked) => setSelectedAccess((current) => {
+          const next = new Set(current);
+          if (checked) next.add(key); else next.delete(key);
+          return next;
+        })}>{node}</ConnectorSelectRow>
+    );
+  };
   for (const server of localServers) {
+    const key = `server:${server.name}`;
+    const localUrl = server.config.type === "remote" ? connectorUrlKey(server.config.url) : null;
+    const accountCopy = localUrl ? accountConnections?.find((item) => connectorUrlKey(item.url) === localUrl) : undefined;
+    const preset = localPresets.get(server.name);
+    const shareable = canChangeAccess && (accountCopy ? canShareConnection(accountCopy) : preset);
+    if (accountCopy && shareable) localConnectionIds.add(accountCopy.id);
+    if (shareable) accessRows.set(key, {
+      key, name: displayName(server.name), local: true, preset, connection: accountCopy,
+      audience: accountCopy?.access ? connectionAudience(accountCopy.access, libraryDirectory) : null,
+    });
+
     const status = resolveStatus(server);
     const group = localServerInventoryGroup(status);
     const match = resolveQuickConnectMatch(server.name);
@@ -1728,11 +2078,12 @@ export function McpView(props: McpViewProps) {
     const attention = libraryRowAttention(group);
     rows.push({
       needsSignIn: group === "needs_signin",
-      key: `server:${server.name}`,
-      section: "mac",
+      key,
+      section: connectorAccessOn ? "mine" : "mac",
       taxonomy: "mcp",
+      sortName: name,
       searchText: `${server.name} ${name} ${match?.description ?? ""} ${server.config.type === "remote" ? server.config.url : server.config.command?.join(" ") ?? ""}`,
-      node: (
+      node: selectable(key, (
         <ExtensionCard
           name={name}
           description={error ?? match?.description ?? localServerTypeLabel(server)}
@@ -1743,10 +2094,13 @@ export function McpView(props: McpViewProps) {
           connected={group === "ready"}
           disabled={props.busy}
           statusChip={attention.statusChip}
+          local={!accountConnections && !signedOut}
+          menu={itemMenu(name, { kind: "server", entry: server }, shareable ? shareAccess(key) : undefined)}
+          trailing={accessFor(key) ?? (accountConnections && !accountCopy ? <ConnectorAccessLabel audience={null} /> : undefined)}
           nextActionLabel={group === "ready" || group === "disabled" ? undefined : friendlyStatus(status)}
           onClick={() => openDetail({ kind: "server", entry: server })}
         />
-      ),
+      )),
     });
   }
 
@@ -1759,14 +2113,17 @@ export function McpView(props: McpViewProps) {
       key: `skill:${skill.path}`,
       section: fromOrg ? "openwork" : "mac",
       taxonomy: "skill",
+      sortName: skill.name,
       searchText: `${skill.name} ${skill.description ?? ""}`,
       node: (
         <ExtensionCard
           name={skill.name}
-          description={skill.description ?? t("extensions.row_skill_fallback")}
+          description={skill.description ?? ""}
           taxonomy="skill"
           connected={!hidden}
           hidden={hidden}
+          local={!fromOrg}
+          menu={itemMenu(skill.name, { kind: "skill", skill }, shareSkill(skill), fromOrg ? { id: skill.path } : undefined)}
           onClick={() => openDetail({ kind: "skill", skill })}
         />
       ),
@@ -1775,34 +2132,43 @@ export function McpView(props: McpViewProps) {
 
   const recordedConnectionFor = (name: string) => orgMcpItems.filter(isOrgMcpConnectionItem).find((item) => connectionPluginName(item.name) === name.toLowerCase() && item.orgMcpConnection.readiness !== undefined);
 
+  const skillDescriptions = new Map(installedSkills.filter(skill => skill.origin === "openwork-connect")
+    .map(skill => [skill.path, skill.description?.trim()]));
+  const installedDescriptions = new Map(installedPlugins.map(plugin => {
+    const file = plugin.files.find(file => libraryPluginFileKind(file.objectType) === "skill");
+    return [plugin.pluginId, file?.description?.trim() || (file && skillDescriptions.get(file.path)) || plugin.description?.trim()];
+  }));
   for (const plugin of ownedPlugins) {
     const taxonomy = libraryCloudItemTaxonomy(plugin.componentKinds, plugin.componentCount);
     if (taxonomy === "connection" && recordedConnectionFor(plugin.name)) continue;
+    if (taxonomy === "connection" && localConnectionIds.has(connectionForPlugin(plugin.name)?.id ?? "")) continue;
     const audience = libraryCloud.audienceFor(plugin.id);
     const shared = isLibraryAudienceShared(audience);
     const group = taxonomy === "connection" ? connectorGroup(plugin.name) : "ready";
     const attention = libraryRowAttention(group);
     const connection = taxonomy === "connection" ? connectionForPlugin(plugin.name) : undefined;
+    const description = taxonomy === "skill" ? installedDescriptions.get(plugin.id) || plugin.description : plugin.description;
     rows.push({
       needsSignIn: group === "needs_signin",
       key: `mine:${plugin.id}`,
       section: "mine",
       taxonomy,
-      searchText: `${plugin.name} ${plugin.description ?? ""}`,
+      sortName: plugin.name,
+      searchText: [plugin.name, description, description !== plugin.description ? plugin.description : null].join(" "),
       node: (
         <ExtensionCard
           name={plugin.name}
-          description={plugin.description ?? kindLabel(taxonomy)}
+          description={description ?? (taxonomy === "skill" ? "" : kindLabel(taxonomy))}
           url={connection?.url}
           taxonomy={taxonomy}
           connected={group === "ready"}
           statusChip={attention.statusChip}
-          nextActionLabel={group === "needs_signin" ? attention.actionLabel : undefined}
+          nextActionLabel={attention.actionLabel}
           onNextAction={group === "needs_signin" && connection
             ? () => startConnectionSignIn(connection.id)
             : undefined}
           onClick={() => openOwnedPlugin(plugin)}
-          trailing={(
+          menu={(
             <LibraryRowMenu
               name={plugin.name}
               canEdit={taxonomy === "skill"}
@@ -1826,6 +2192,7 @@ export function McpView(props: McpViewProps) {
       key: `connect-mcp:${entry.id ?? entry.name}`,
       section: "openwork",
       taxonomy: "connection",
+      sortName: entry.name,
       searchText: `${entry.name} ${entry.pluginName ?? ""} ${entry.marketplaceName ?? ""}`,
       node: (
         <ExtensionCard
@@ -1839,6 +2206,7 @@ export function McpView(props: McpViewProps) {
           connected={group === "ready"}
           statusChip={attention.statusChip}
           nextActionLabel={attention.actionLabel}
+          menu={itemMenu(entry.name, { kind: "connect-mcp", entry }, undefined, { id: entry.id ?? entry.name })}
           onClick={() => openDetail({ kind: "connect-mcp", entry })}
         />
       ),
@@ -1857,21 +2225,24 @@ export function McpView(props: McpViewProps) {
     const attention = libraryRowAttention(group);
     const hidden = isOpenWorkExtensionHidden(`plugin:${plugin.pluginId}`);
     const fileCount = plugin.files.length;
+    const description = taxonomy === "skill" ? installedDescriptions.get(plugin.pluginId) : plugin.description;
     rows.push({
       needsSignIn: group === "needs_signin",
       key: `plugin:${plugin.pluginId}`,
       section: "openwork",
       taxonomy,
-      searchText: [plugin.name, plugin.description ?? "", ...plugin.files.map((file) => `${file.title} ${file.objectType} ${file.path}`)].join(" "),
+      sortName: plugin.name,
+      searchText: [plugin.name, description, plugin.description, ...plugin.files.map((file) => `${file.title} ${file.objectType} ${file.path}`)].join(" "),
       node: (
         <ExtensionCard
           name={plugin.name}
-          description={plugin.description ?? t(fileCount === 1 ? "extensions.row_one_capability" : "extensions.row_capabilities", { count: String(fileCount) })}
+          description={taxonomy === "skill" ? description ?? "" : description ?? t(fileCount === 1 ? "extensions.row_one_capability" : "extensions.row_capabilities", { count: String(fileCount) })}
           taxonomy={taxonomy}
           connected={group === "ready" && !hidden}
           hidden={hidden}
           statusChip={attention.statusChip}
           nextActionLabel={attention.actionLabel}
+          menu={itemMenu(plugin.name, { kind: "plugin", plugin }, shareOwned(plugin.pluginId), { id: `plugin:${plugin.pluginId}`, pluginId: plugin.pluginId })}
           onClick={() => openDetail({ kind: "plugin", plugin })}
         />
       ),
@@ -1880,6 +2251,11 @@ export function McpView(props: McpViewProps) {
 
   for (const item of orgMcpItems.filter(isOrgMcpConnectionItem)) {
     const connection = item.orgMcpConnection;
+    if (localConnectionIds.has(connection.id)) continue;
+    const accountCopy = accountConnections?.find((entry) => entry.id === connection.id);
+    if (canChangeAccess && accountCopy?.access && canShareConnection(accountCopy)) accessRows.set(item.id, {
+      key: item.id, name: connectorTitle(item.name), local: false, connection: accountCopy, audience: connectionAudience(accountCopy.access, libraryDirectory),
+    });
     const recordedView = { checking: checkingConnections.has(connection.id) };
     const recordedState = recordedConnectorState(connection, recordedView);
     const personalSignIn = recordedState === "Sign in" && connection.credentialMode === "per_member";
@@ -1888,30 +2264,46 @@ export function McpView(props: McpViewProps) {
     if (!recordedState && (myConnectionIds.has(connection.id) || ownedPluginNames.has(connectionPluginName(item.name)))) continue;
     const group = resolveExtensionInventoryGroup(item);
     const attention = libraryRowAttention(group);
+    const adminRepair = discoveryAccess && !canConfigureConnectors && (recordedState === "Set up" || group === "needs_admin_setup" || connection.reconnectActionOwner === "organization_admin");
+    const showCheck = guided ? canConfigureConnectors && (recordedState === "Couldn't verify" || recordedState === "Not checked")
+      : recordedState === "Couldn't verify" || recordedState === "Ready" || recordedState === "Not checked" || recordedState === "Checking…";
     rows.push({
       needsSignIn: group === "needs_signin",
       key: item.id,
-      section: myConnectionIds.has(connection.id) ? "mine" : "openwork",
+      section: myConnectionIds.has(connection.id) || accessRows.has(item.id) ? "mine" : "openwork",
       taxonomy: "connection",
+      sortName: item.name,
       searchText: `${item.name} ${item.description ?? ""} ${connection.url}`,
-      node: (
+      node: selectable(item.id, (
         <ExtensionCard
           name={item.name}
+          iconSrc={guided ? onboardingConnectorLogo(item.name) : undefined}
           description={recordedState ? `${recordedConnectorNote(connection, recordedView)}${!canManageCloudConnections && (recordedState === "Couldn't verify" || recordedState === "Not checked") ? " An admin can check it." : ""}` : item.description?.trim() || t("extensions.row_shared_connection")}
           taxonomy="connection"
           url={connection.url}
           connected={recordedState ? recordedState === "Ready" : group === "ready"}
           statusChip={attention.statusChip}
-          nextActionLabel={providerSettings ? providerSettings.label : retryAfterSetting ? "Try again" : personalSignIn ? "Sign in" : recordedState === "Set up" ? "Set up" : recordedState ? undefined : attention.actionLabel}
+          nextActionLabel={adminRepair ? undefined : providerSettings ? providerSettings.label : retryAfterSetting ? "Try again" : personalSignIn ? "Sign in" : recordedState === "Set up" ? "Set up" : recordedState ? undefined : attention.actionLabel}
           onNextAction={providerSettings
             ? () => openProviderSettings(providerSettings.url)
-            : personalSignIn || retryAfterSetting ? () => props.connectOrgMcp?.(connection.id) : undefined}
-          trailing={recordedState === "Couldn't verify" || recordedState === "Ready" || recordedState === "Not checked" || recordedState === "Checking…" ? (
-            <Button size="sm" variant="outline" disabled={!canManageCloudConnections || recordedState === "Checking…"} title={!canManageCloudConnections ? "An admin can check this connection." : undefined} onClick={() => void checkAgain(connection.id)}>{recordedState === "Checking…" ? "Checking…" : recordedState === "Not checked" ? "Check now" : "Check again"}</Button>
-          ) : undefined}
+            : personalSignIn || retryAfterSetting ? () => connectExisting(connection.id) : undefined}
+          menu={itemMenu(item.name, { kind: "org-mcp", item }, accessRows.has(item.id) ? shareAccess(item.id) : shareConnection(item), { id: item.id })}
+          actionReplacesStatus={showCheck && recordedState !== "Ready"}
+          trailing={<>{adminRepair && discoveryAccess ? (
+            <ConnectorAccessRequest context={discoveryAccess.request} name={item.name} presetId={connection.nativeProviderKey ?? connectorPresets.find(preset => preset.url === connection.url)?.presetId} />
+          ) : showCheck ? (
+            <PublicPart path="library.setup.verify" value={{
+              location: "row", busy: recordedState === "Checking…", disabled: !canConfigureConnectors || recordedState === "Checking…",
+            }}>
+              <Button size="xs" variant="ghost" className="h-6 px-1.5 text-xs font-normal text-muted-foreground" disabled={!canConfigureConnectors || recordedState === "Checking…"}
+                title={!canConfigureConnectors ? "An admin can check this connection." : undefined} onClick={() => void checkAgain(connection.id)}>
+                {recordedState === "Checking…" ? "Checking…" : recordedState === "Not checked" ? "Check now" : "Check again"}
+              </Button>
+            </PublicPart>
+          ) : null}{accessFor(item.id)}</>}
           onClick={() => openDetail({ kind: "org-mcp", item })}
         />
-      ),
+      )),
     });
   }
 
@@ -1926,6 +2318,7 @@ export function McpView(props: McpViewProps) {
       key: `model:${provider.id}`,
       section: "openwork",
       taxonomy: "model",
+      sortName: provider.name,
       searchText: `${provider.name} ${provider.modelNames.join(" ")}`,
       node: (
         <ExtensionCard
@@ -1951,35 +2344,71 @@ export function McpView(props: McpViewProps) {
           onNextAction={startSignIn}
           onClick={startSignIn ?? libraryModels.onOpenAiProviders}
           trailing={waiting ? (
-            <Button size="sm" variant="ghost" onClick={libraryModels.onCancelSignIn}>{t("common.cancel")}</Button>
+            <PublicPart path="library.inventory.entry.cancelSignIn" value={{ label: t("common.cancel") }}>
+              {({ label }) => <Button size="sm" variant="ghost" onClick={libraryModels.onCancelSignIn}>{label}</Button>}
+            </PublicPart>
           ) : undefined}
         />
       ),
     });
   }
 
-  const sharedOwned = ownedPlugins.filter((plugin) => isLibraryAudienceShared(libraryCloud.audienceFor(plugin.id)));
-  const firstSharedOwned = sharedOwned[0];
-  const openworkRowCount = rows.filter((row) => row.section === "openwork").length;
-  const needsSignInCount = rows.filter((row) => row.needsSignIn === true).length;
-  const sectionMeta: Partial<Record<LibrarySection, string | null>> = {
-    mine: firstSharedOwned
-      ? t("extensions.section_mine_shared", { count: String(sharedOwned.length), audience: libraryAudienceName(libraryCloud.audienceFor(firstSharedOwned.id)) })
-      : t("extensions.section_mine_just_me", { count: String(ownedPlugins.length) }),
-    openwork: openworkRowCount > 0 ? t("extensions.section_openwork_meta", { count: String(openworkRowCount) }) : null,
-  };
+  const needsSignInCount = rows.filter((row) => matchesExtensionFilter(filter, row.taxonomy) && row.needsSignIn === true).length;
 
+  const discovering = Boolean(guided && screen.kind === "catalog");
+  const canDiscover = guided && !onlyNeedsSignIn && filter === "connection";
+  const catalog = guided ? discoveryPresets(connectorPresets, nativeUrls) : connectorPresets;
+  const catalogState: LibraryConnectorCatalogState = !canLoadConnectorPresets || connectorPresetsQuery.data !== undefined
+    ? { kind: "ready" }
+    : connectorPresetsQuery.isError ? { kind: "error", onRetry: () => void connectorPresetsQuery.refetch() } : { kind: "loading" };
+  const browse = () => {
+    markFeatureUsed("onboardingImprovement");
+    setConnectorQuery(canDiscover ? search : "");
+    setScreen({ kind: "catalog" });
+  };
+  const resumed = props.initialConnector && props.initialConnector !== CUSTOM_CONNECTOR
+    ? presetForConnector(props.initialConnector, connectorPresets) : undefined;
+  const [resumedConnector, setResumedConnector] = useState(false);
+  if (resumed && !resumedConnector && props.inventoryLoading !== true) {
+    setResumedConnector(true);
+    if (addedConnectorUrls.has(resumed.url)) setConnectorQuery(resumed.displayName);
+    else setScreen({ kind: "connector-setup", preset: resumed, from: "catalog" });
+  }
+  const renderCatalog = (preview = false, picker = false) => (
+    <PublicPart path="library.catalog" value={{ guided: Boolean(guided), preview, state: preview ? "ready" : catalogState.kind }}>
+      <LibraryConnectorCatalogPage
+        guided={guided}
+        access={discoveryAccess}
+        embedded={guided}
+        preview={preview}
+        picker={picker}
+        onBrowse={browse}
+        search={guided ? picker ? { query: connectorQuery, setQuery: setConnectorQuery } : { query: search, setQuery: setSearch } : undefined}
+        presets={preview ? suggestions : catalog}
+        loadState={preview ? { kind: "ready" } : catalogState}
+        addedUrls={addedConnectorUrls}
+        signInsByUrl={connectorSignInsByUrl}
+        onBack={() => toList()}
+        onPick={preset => setScreen({ kind: "connector-setup", preset, from: screen.kind === "catalog" ? "catalog" : "list" })}
+        onSomethingElse={() => handleAddKind("mcp")}
+      />
+    </PublicPart>
+  );
+  const suggestions = canDiscover && !discovering ? catalog.filter(preset => !addedConnectorUrls.has(preset.url) && (
+    search.trim() ? matchesConnector(preset, search) : suitePresets.some(suite => suite.presetId === preset.presetId)
+  )) : [];
+  const selectedRows = [...selectedAccess].flatMap((key) => accessRows.get(key) ?? []);
   const inventory = (
     <LibraryInventory
+      suggestions={suggestions.length && !props.inventoryLoading && !inventoryError ? renderCatalog(true) : null}
       rows={rows}
       loading={props.inventoryLoading === true}
       filter={filter}
       search={search}
-      sectionMeta={sectionMeta}
       onlyNeedsSignIn={onlyNeedsSignIn}
       signedOut={signedOut}
       onSignUp={props.onOpenCloudAccount}
-      emptyState={(
+      emptyState={canDiscover && !discovering && !inventoryError && (!search.trim() || catalog.some(preset => matchesConnector(preset, search))) ? renderCatalog() : (
         <LibraryEmptyState
           filter={filter}
           searching={Boolean(search.trim())}
@@ -1999,65 +2428,71 @@ export function McpView(props: McpViewProps) {
   const sharePlugin = screen.kind === "share" ? libraryCloud.pluginById.get(screen.pluginId) ?? null : null;
   const deleteTarget = deleteTargetId ? libraryCloud.pluginById.get(deleteTargetId) ?? null : null;
   const deleteAudience = deleteTarget ? libraryCloud.audienceFor(deleteTarget.id) : emptyLibraryAudience;
-  const toList = () => setScreen({ kind: "list" });
+  const toList = () => {
+    setConnectorQuery("");
+    setScreen({ kind: "list" });
+  };
 
+  let setupDialog: ReactNode = null;
   if (screen.kind === "create") {
     const addKind = screen.addKind;
-    return (
+    const asDialog = guided && addKind === "mcp";
+    const form = (
       <AddLibraryItemPage
+        dialog={asDialog}
         kind={addKind}
         busy={props.busy}
         cloud={cloudSession.isSignedIn}
-        canConfigureMcpConnections={canManageCloudConnections}
+        canConfigureMcpConnections={canConfigureConnectors}
         addsPersonalConnection={addsPersonalConnection}
         connectorPresets={connectorPresets}
         checkMcpServer={libraryAddOptions.cloudSignedIn
           ? (url) => cloudSession.client.discoverMcpConnectionRequirements(activeOrganizationId, url)
           : undefined}
         crumbs={addKind === "mcp" ? [{ label: t("extensions.connector_catalog_title"), onClick: () => setScreen({ kind: "catalog" }) }] : undefined}
+        onBack={screen.fromCatalog ? () => setScreen({ kind: "catalog" }) : toList}
         onClose={toList}
         onCreate={(input) => handleCreateLibraryItem(addKind, input)}
       />
     );
+    if (!asDialog) return form;
+    setupDialog = form;
   }
-  if (screen.kind === "catalog") {
-    let loadState: LibraryConnectorCatalogState = { kind: "ready" };
-    if (canLoadConnectorPresets && connectorPresetsQuery.data === undefined) {
-      if (connectorPresetsQuery.isFetching) {
-        loadState = { kind: "loading" };
-      } else if (connectorPresetsQuery.isError) {
-        loadState = { kind: "error", onRetry: () => {
-          void connectorPresetsQuery.refetch();
-        } };
-      }
-    }
-    return (
-      <LibraryConnectorCatalogPage
-        presets={connectorPresets}
-        loadState={loadState}
-        addedUrls={addedConnectorUrls}
-        signInsByUrl={connectorSignInsByUrl}
-        onBack={toList}
-        onPick={(preset) => setScreen({ kind: "connector-setup", preset })}
-        onSomethingElse={() => setScreen({ kind: "create", addKind: "mcp" })}
-      />
-    );
-  }
+  if (screen.kind === "catalog" && !guided && !props.guidedConnectors) return renderCatalog();
   if (screen.kind === "connector-setup") {
     const preset = screen.preset;
-    const connectorSetupUrl = denConnectorSetupUrl(denBaseUrl, preset.presetId);
-    return (
-      <LibraryConnectorSetupPage
-        preset={preset}
-        canSetUpOrganizationApp={canManageCloudConnections}
-        onSetUpInCloud={connectorSetupUrl ? () => {
-          void openDesktopUrl(connectorSetupUrl);
-        } : undefined}
-        onBack={toList}
-        onCatalog={() => setScreen({ kind: "catalog" })}
-        onSubmit={(input) => handleConnectorSetup(preset, input)}
-      />
+    const setup = connectorSetupDestination(organization, denBaseUrl, cloudSession.baseUrl, preset.presetId, openDesktopUrl);
+    const form = (
+      <PublicPart path="library.setup" value={{ guided: Boolean(props.guidedConnectors) }}>
+        <LibraryConnectorSetupPage
+          dialog={guided}
+          onDismiss={guided ? toList : undefined}
+          guided={props.guidedConnectors}
+          preset={preset}
+          canSetUpOrganizationApp={discoveryAccess?.canSetUp ?? canManageCloudConnections}
+          onSetUpInCloud={setup?.open}
+          internalSetup={setup?.internal}
+          onBack={guided ? () => setScreen({ kind: screen.from }) : toList}
+          onCatalog={() => setScreen({ kind: screen.from })}
+          onSubmit={(input) => handleConnectorSetup(preset, input)}
+        />
+      </PublicPart>
     );
+    if (!guided) return form;
+    setupDialog = form;
+  }
+  if (screen.kind === "share-local" && screen.scope === shareScope && libraryDirectory && !addDisabledReason && props.allowManageExtensions) {
+    const { draft } = screen;
+    return <LibrarySharePage name={draft.name} description={t("extensions.share_local_copy", { org: accessOrganization })}
+      instructions={draft.instructions} taxonomy="skill" icon={libraryIconFor("skill")} directory={libraryDirectory}
+      initialAudience={emptyLibraryAudience} canShareOrgWide={canManageCloudConnections} onCancel={toList}
+      onSave={async (targets, audience) => {
+        if (!accountUnchanged() || !targets.length) throw new Error(t("extensions.cloud_unavailable"));
+        const id = screen.copyId ?? await createLibraryItem("skill", draft);
+        setScreen({ ...screen, copyId: id });
+        await shareWith({ id, name: draft.name }, targets, audience);
+        refreshLibrary();
+      }} />;
   }
   if (screen.kind === "share" && sharePlugin) {
     const taxonomy = libraryCloudItemTaxonomy(sharePlugin.componentKinds, sharePlugin.componentCount);
@@ -2072,6 +2507,27 @@ export function McpView(props: McpViewProps) {
         canShareOrgWide={canManageCloudConnections}
         onCancel={toList}
         onSave={(targets, audience) => shareWith(sharePlugin, targets, audience)}
+      />
+    );
+  }
+  if (screen.kind === "connector-access") {
+    const [first] = screen.rows;
+    const many = screen.rows.length > 1;
+    setupDialog = (
+      <LibrarySharePage
+        dialog
+        name={many ? t("extensions.access_connectors", { count: String(screen.rows.length) }) : first?.name ?? ""}
+        description={many ? t("extensions.access_replaces") : null}
+        taxonomy="connection"
+        icon={libraryIconFor("connection")}
+        directory={libraryDirectory}
+        initialAudience={many ? emptyLibraryAudience : first?.audience ?? emptyLibraryAudience}
+        canShareOrgWide={canManageCloudConnections}
+        onCancel={toList}
+        onSave={async (_targets, audience) => {
+          setScreen({ kind: "list" });
+          await saveAccess(screen.rows, audience);
+        }}
       />
     );
   }
@@ -2100,38 +2556,51 @@ export function McpView(props: McpViewProps) {
 
   if (useRoutedDetail && props.detailId) {
     if (activeTarget) {
-      return detailPanels;
+      return <>{detailPanels()}{setupDialog}</>;
     }
     return (
       <div className="mx-auto flex w-full max-w-3xl flex-col gap-6 animate-in fade-in duration-300">
         {detailBreadcrumbs ? <LibraryBreadcrumbs items={detailBreadcrumbs} /> : (
-          <Button
-            variant="ghost"
-            size="sm"
-            className="-ml-2 w-fit gap-1 px-2 text-muted-foreground"
-            onClick={closeDetail}
-          >
-            <ChevronLeft size={16} />
-            {t("extensions.title")}
-          </Button>
+          <PublicPart path="library.detail.back" value={{ label: t("extensions.title"), Icon: ChevronLeft }}>
+            {({ label, Icon }) => (
+              <Button
+                variant="ghost"
+                size="sm"
+                className="-ml-2 w-fit gap-1 px-2 text-muted-foreground"
+                onClick={closeDetail}
+              >
+                <Icon size={16} />
+                {label}
+              </Button>
+            )}
+          </PublicPart>
         )}
         {props.inventoryLoading === true || pendingPlugin ? (
-          <p className="flex items-center gap-2 text-sm text-dls-secondary">
-            <Loader2 size={14} className="animate-spin" />
-            {t("extensions.detail_loading")}
-          </p>
+          <PublicPart path="library.detail.loading" value={{ label: t("extensions.detail_loading") }}>
+            {({ label }) => (
+              <p className="flex items-center gap-2 text-sm text-dls-secondary">
+                <Loader2 size={14} className="animate-spin" />
+                {label}
+              </p>
+            )}
+          </PublicPart>
         ) : (
-          <p className="text-sm text-dls-secondary">{t("extensions.detail_unavailable")}</p>
+          <PublicPart path="library.detail.unavailable" value={{ label: t("extensions.detail_unavailable") }}>
+            {({ label }) => <p className="text-sm text-dls-secondary">{label}</p>}
+          </PublicPart>
         )}
       </div>
     );
   }
 
+  const managedUnavailable = !discovering && localServers.length > 0 && props.managedOAuthAvailable === false;
   return (
     <section className="w-full animate-in fade-in duration-300">
       {props.headerActionsTarget ? createPortal(addControl, props.headerActionsTarget) : props.headerActionsTarget === undefined ? (
         <div className="mb-5 flex h-[52px] items-center justify-between border-b border-dls-border px-6">
-          <h1 className="text-base leading-6 font-medium">{t("extensions.title")}</h1>
+          <PublicPart path="library.heading" value={{ label: t("extensions.title") }}>
+            {({ label }) => <h1 className="text-base leading-6 font-medium">{label}</h1>}
+          </PublicPart>
           {addControl}
         </div>
       ) : null}
@@ -2141,20 +2610,26 @@ export function McpView(props: McpViewProps) {
         </div>
       ) : null}
 
-      {props.allowManageExtensions ? null : (
+      {props.allowManageExtensions || discovering ? null : guided ? (
+        <p className="mb-4 text-[13px] text-dls-secondary" data-testid="manage-extensions-policy-notice">
+          {t("extensions.discover_member")} {props.builtInExtensionsDisabled ? t("extensions.builtins_disabled_notice") : null}
+        </p>
+      ) : (
         <div
           data-testid="manage-extensions-policy-notice"
           className="mb-5 rounded-xl border border-dls-border bg-dls-hover px-4 py-4 text-xs leading-5 text-dls-secondary"
         >
           <p className="text-sm font-medium text-foreground">Your team’s tool access</p>
           <p className="mt-1">{manageExtensionsDisabledReason()}</p>
-          <p className="mt-2">Need an MCP server or skill? Ask your admin to share it with your team or allow local tools in Team → Access. You can still sign in to available connections below.</p>
+          <p className="mt-2">Need a connector or skill? Ask your admin to share it with your team or allow local tools in Team → Access. You can still sign in to available connections below.</p>
           {props.builtInExtensionsDisabled ? <p className="mt-2">{t("extensions.builtins_disabled_notice")}</p> : null}
         </div>
       )}
 
-      {props.opencodeImport && props.allowManageExtensions ? (
+      {filter === "connection" && props.opencodeImport && props.allowManageExtensions ? (
         <OpencodeConnectionsImport
+          key={props.opencodeImport.workspaceId}
+          suggestion
           source={props.opencodeImport}
           stateOf={(name) => {
             const server = props.mcpServers.find((entry) => entry.name === name);
@@ -2165,90 +2640,145 @@ export function McpView(props: McpViewProps) {
         />
       ) : null}
 
-      <div className="mb-5 flex flex-wrap items-center gap-1.5" aria-label={t("extensions.filters_label")}>
-        {libraryInventoryFilters({ models: Boolean(props.libraryModels) }).map((f) => {
-          const selected = filter === f;
-          return (
-            <button
-              key={f}
-              type="button"
-              aria-pressed={selected}
-              onClick={() => setInventoryFilter(f)}
-              className={`inline-flex h-7 items-center rounded-full px-3 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-ring ${
-                selected
-                  ? "bg-foreground text-background"
-                  : "bg-dls-hover text-dls-text hover:bg-dls-border/60"
-              }`}
+      <PublicPart path="library.view" value={{}} active={!nativeSections && !managedUnavailable && !discovering && filter !== "plugin"}>
+        {discoveryAccess ? (
+          <LibraryToolbar
+            filter={filter} models={Boolean(props.libraryModels)} onFilter={setInventoryFilter}
+            onManageModels={libraryModels?.onOpenAiProviders}
+            needsSignIn={needsSignInCount} onlyNeedsSignIn={onlyNeedsSignIn} toggleSignIn={toggleNeedsSignIn}
+            browsing={false} restricted={!discoveryAccess.canSetUp && !discoveryAccess.canAddPersonal}
+            query={search} onSearch={setSearch}
+            onAdd={handleAddKind} onBrowse={browse} onBack={toList}
+            onRefresh={props.onRefresh ? refreshLibrary : undefined} busy={props.busy} disabledReason={addDisabledReason}
+            warning={<LibraryStatusWarning message={filter === "connection" ? props.mcpStatus : null} />}
+          />
+        ) : (
+          <PublicPart path="library.toolbar" value={{ category: filter, browsing: false, guided: false }}>
+            <div className="sticky top-0 z-10 before:absolute before:inset-x-0 before:bottom-full before:h-5 before:bg-background mb-5 flex flex-wrap items-center gap-2 bg-background py-2" aria-label={t("extensions.filters_label")}>
+              <div className="flex max-w-full flex-wrap items-center rounded-lg bg-dls-hover p-0.5">
+                <LibraryCategories guided filter={filter} models={Boolean(props.libraryModels)} onFilter={setInventoryFilter} />
+              </div>
+              {needsSignInCount > 0 || onlyNeedsSignIn ? (
+                <>
+                  <span className="mx-1 h-4 w-px bg-border" aria-hidden />
+                  <PublicPart path="library.toolbar.needsSignIn" value={{ label: t("extensions.filter_needs_sign_in"), count: needsSignInCount, selected: onlyNeedsSignIn, invoke: toggleNeedsSignIn }}>
+                    {({ label, count, selected, invoke }) => (
+                      <button
+                        type="button"
+                        aria-pressed={selected}
+                        onClick={invoke}
+                        data-testid="library-needs-sign-in-filter"
+                        className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-3 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-ring ${
+                          selected
+                            ? "border-foreground bg-foreground text-background"
+                            : "border-border bg-background text-muted-foreground hover:border-foreground/40 hover:text-foreground"
+                        }`}
+                      >
+                        <span className="size-1.5 rounded-full bg-amber-9" aria-hidden />
+                        {label}
+                        <span className={selected ? "text-background/70" : "text-dls-secondary"}>{count}</span>
+                      </button>
+                    )}
+                  </PublicPart>
+                </>
+              ) : null}
+              <div className="ml-auto flex items-center gap-1">
+                <div className="mr-1 w-[min(260px,55vw)]">
+                  <PublicPart path="library.toolbar.search" value={{ placeholder: t("extensions.search_library"), browsing: false, searching: Boolean(search.trim()) }}>
+                    {({ placeholder }) => (
+                      <SettingsListSearchInput
+                        containerClassName="h-8 rounded-lg border-transparent bg-dls-hover shadow-none focus-within:border-border focus-within:bg-background"
+                        placeholder={placeholder}
+                        aria-label={placeholder}
+                        value={search}
+                        onChange={event => setSearch(event.currentTarget.value)}
+                      />
+                    )}
+                  </PublicPart>
+                </div>
+                {props.onRefresh ? (
+                  <RefreshButton className="h-[30px] w-8 rounded-lg hover:bg-dls-hover" busy={props.busy} onRefresh={refreshLibrary}>
+                    {t("common.refresh")}
+                  </RefreshButton>
+                ) : null}
+                <LibraryStatusWarning message={filter === "connection" ? props.mcpStatus : null} />
+                {offersConnectors && (
+                  <PublicPart path="library.connector.add" value={{ label: t(filter === "skill" ? "extensions.add_skill_short" : filter === "plugin" ? "extensions.add_plugin" : "extensions.add_connector_short"), Icon: Plus }}>
+                    {({ label, Icon }) => (
+                      <Button size="sm" className="shrink-0 rounded-lg" onClick={filter === "skill" || filter === "plugin" ? props.onOpenCloudAccount : startAddingConnector}>
+                        <Icon aria-hidden="true" />{label}
+                      </Button>
+                    )}
+                  </PublicPart>
+                )}
+              </div>
+            </div>
+          </PublicPart>
+        )}
+
+        {managedUnavailable ? (
+          <PublicPart path="library.mcp.managedUnavailable" value={{}}>
+            <div
+              data-testid="mcp-managed-oauth-unavailable"
+              className="mb-4 rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs text-foreground"
             >
-              {extensionFilterLabel(f)}
-            </button>
-          );
-        })}
-        {needsSignInCount > 0 || onlyNeedsSignIn ? (
-          <>
-            <span className="mx-1 h-4 w-px bg-border" aria-hidden />
-            <button
-              type="button"
-              aria-pressed={onlyNeedsSignIn}
-              onClick={toggleNeedsSignIn}
-              data-testid="library-needs-sign-in-filter"
-              className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-3 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-ring ${
-                onlyNeedsSignIn
-                  ? "border-foreground bg-foreground text-background"
-                  : "border-border bg-background text-muted-foreground hover:border-foreground/40 hover:text-foreground"
-              }`}
-            >
-              <span className="size-1.5 rounded-full bg-amber-9" aria-hidden />
-              {t("extensions.filter_needs_sign_in")}
-              <span className={onlyNeedsSignIn ? "text-background/70" : "text-dls-secondary"}>{needsSignInCount}</span>
-            </button>
-          </>
+              {t("mcp.managed_oauth_unavailable")}
+            </div>
+          </PublicPart>
         ) : null}
-        <div className="ml-auto flex items-center gap-1">
-          <div className="mr-1 w-[min(220px,40vw)]">
-            <SettingsListSearchInput
-              containerClassName="h-[30px] rounded-lg bg-background hover:bg-background"
-              placeholder={t("extensions.search_placeholder")}
-              aria-label={t("extensions.search_placeholder")}
-              value={search}
-              onChange={(e) => setSearch(e.currentTarget.value)}
-            />
-          </div>
-          {props.onRefresh ? (
-            <RefreshButton className="h-[30px] w-8 rounded-lg hover:bg-dls-hover" busy={props.busy} onRefresh={refreshLibrary}>
-              {t("common.refresh")}
-            </RefreshButton>
-          ) : null}
-          <LibraryStatusWarning message={props.mcpStatus} />
-        </div>
-      </div>
 
-      {localServers.length > 0 && props.managedOAuthAvailable === false ? (
-        <div
-          data-testid="mcp-managed-oauth-unavailable"
-          className="mb-4 rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs text-foreground"
-        >
-          {t("mcp.managed_oauth_unavailable")}
-        </div>
-      ) : null}
+        {!discovering && filter === "connection" && !onlyNeedsSignIn && !search.trim() ? (
+          <ModuleLibrary key={JSON.stringify([cloudSession.baseUrl, activeOrganizationId, identity?.principalId])} />
+        ) : null}
+        {inventory}
+        {setupDialog}
+        {shareAll.length > 0 && canManageCloudConnections && <ConfirmModal
+          open
+          title={t("extensions.access_everyone", { org: accessOrganization })}
+          message={t("extensions.share_all_confirm", { org: accessOrganization, name: shareAll.map(row => row.name).join(", ") })}
+          confirmLabel={t("extensions.share_with", { audience: accessOrganization })}
+          cancelLabel={t("common.cancel")}
+          onCancel={() => setShareAll([])}
+          onConfirm={() => { setShareAll([]); void saveAccess(shareAll, { ...emptyLibraryAudience, orgWide: true }); }}
+        />}
+        {discovering && discoveryAccess ? (
+          <ConnectorPicker query={connectorQuery} onSearch={setConnectorQuery} onClose={toList}
+            onLocal={props.allowManageExtensions && isDesktopRuntime() && !isManagedDesktop() ? () => {
+              setScreen({ kind: "list" });
+              setAddingConnector(true);
+            } : undefined}
+            onCustom={discoveryAccess.canSetUp || discoveryAccess.canAddPersonal ? () => handleAddKind("mcp") : undefined}
+            disabledReason={addDisabledReason}>
+            {renderCatalog(false, true)}
+          </ConnectorPicker>
+        ) : null}
+        {!discovering && selectedRows.length ? (
+          <ConnectorAccessBar count={selectedRows.length} busy={savingAccess.length > 0} onClear={() => setSelectedAccess(new Set())}>
+            <ConnectorAccessMenu bulk name={t("extensions.access_connectors", { count: String(selectedRows.length) })} organization={accessOrganization}
+              places={["me", "shared", ...(canManageCloudConnections ? ["everyone" as const] : [])]} busy={savingAccess.length > 0}
+              onPick={(place) => pickAccess(selectedRows, place)} />
+          </ConnectorAccessBar>
+        ) : null}
+        {localOnly?.audience ? <ConnectorLocalDialog name={localOnly.name} audience={localOnly.audience} onCancel={() => setLocalOnly(null)} onConfirm={() => void keepOnComputer(localOnly)} /> : null}
+      </PublicPart>
 
-      {inventory}
+      {!discovering && filter === "plugin" && props.pluginsContent ? <div className="mt-6">{props.pluginsContent}</div> : null}
 
-      {filter === "plugin" && props.pluginsContent ? <div className="mt-6">{props.pluginsContent}</div> : null}
-
-      <McpAdvancedConfigSection
-        open={showAdvanced}
-        configScope={configScope}
-        activeConfig={activeConfig}
-        canRevealConfig={canRevealConfig}
-        revealBusy={revealBusy}
-        revealLabel={revealLabel}
-        configError={configError}
-        onToggle={() => setShowAdvanced((current) => !current)}
-        onScopeChange={setConfigScope}
-        onReveal={revealConfig}
-        onAddMcp={props.allowManageExtensions ? () => handleAddKind("workspace-mcp") : undefined}
-      />
+      {!discovering && (!guided || props.allowManageExtensions) && (
+        <McpAdvancedConfigSection
+          open={showAdvanced}
+          configScope={configScope}
+          activeConfig={activeConfig}
+          canRevealConfig={canRevealConfig}
+          revealBusy={revealBusy}
+          revealLabel={revealLabel}
+          configError={configError}
+          onToggle={() => setShowAdvanced((current) => !current)}
+          onScopeChange={setConfigScope}
+          onReveal={revealConfig}
+          onAddMcp={props.allowManageExtensions ? () => handleAddKind("workspace-mcp") : undefined}
+        />
+      )}
 
       <ConfirmModal
         open={logoutOpen}
@@ -2285,8 +2815,34 @@ export function McpView(props: McpViewProps) {
         }}
       />
 
+      {addingConnector ? (
+        <AddConnector
+          connectors={localConnectorDirectory(props.mcpServers.map((server) => server.name))}
+          onCloud={guided ? () => { setAddingConnector(false); setScreen({ kind: "catalog" }); } : undefined}
+          onClose={() => setAddingConnector(false)}
+          onEverywhere={(connector) => {
+            setAddingConnector(false);
+            signInForConnector(connector);
+          }}
+          onThisComputer={async (entry) => {
+            const result = await props.connectMcp(entry);
+            if (!result.ok) return result.error.trim() || t("mcp.connect_failed");
+            toast.success(t("extensions.connector_added_here", { name: entry.name }));
+            return null;
+          }}
+          onCustom={() => {
+            setAddingConnector(false);
+            setAddMcpModalOpen(true);
+          }}
+        />
+      ) : null}
+
       <AddMcpModal
         open={addMcpModalOpen}
+        onBack={guided || offersConnectors ? () => {
+          setAddMcpModalOpen(false);
+          setAddingConnector(true);
+        } : undefined}
         onClose={() => setAddMcpModalOpen(false)}
         onAdd={props.connectMcp}
         busy={props.busy}
@@ -2311,7 +2867,7 @@ export function McpView(props: McpViewProps) {
         }}
       />
 
-      {detailPanels}
+      {detailPanels()}
     </section>
   );
 }
@@ -2340,7 +2896,7 @@ export function localServerInventoryGroup(status: ReactMcpStatus): ExtensionInve
 }
 
 export function localServerTypeLabel(entry: McpServerEntry) {
-  return entry.config.type === "remote" ? t("mcp.type_cloud") : t("mcp.type_local");
+  return entry.config.type === "remote" ? t("mcp.type_remote") : t("mcp.type_local");
 }
 
 export function localServerSourceLabel(entry: McpServerEntry) {
@@ -2374,31 +2930,30 @@ export function LibraryStatusWarning({ message }: { message: string | null }) {
   if (!message?.trim()) return null;
   const tone = libraryStatusTone(message);
   return (
-    <Tooltip>
-      <TooltipTrigger render={
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          className={tone === "warning"
-            ? "h-[30px] w-8 rounded-lg bg-amber-3 text-amber-11 hover:bg-amber-4"
-            : "h-[30px] w-8 rounded-lg text-dls-secondary hover:bg-dls-hover"}
-          aria-label={t("extensions.mcp_status")}
-          aria-describedby={descriptionId}
+    <PublicPart path="library.toolbar.status" value={{ tone }}>
+      <Tooltip>
+        <TooltipTrigger render={
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-[30px] gap-1.5 px-2 text-xs font-normal text-muted-foreground"
+            aria-label={t("extensions.mcp_status")}
+            aria-describedby={descriptionId}
+          >
+            <Info size={14} aria-hidden />{t("extensions.mcp_status")}
+          </Button>
+        } />
+        <TooltipContent
+          id={descriptionId}
+          role="tooltip"
+          side="bottom"
+          align="end"
+          className="max-w-[min(300px,calc(100vw-32px))]"
         >
-          {tone === "warning" ? <TriangleAlert size={15} /> : <Info size={15} />}
-        </Button>
-      } />
-      <TooltipContent
-        id={descriptionId}
-        role="tooltip"
-        side="bottom"
-        align="end"
-        className="max-w-[min(432px,calc(100vw-32px))] flex-col items-start gap-2 rounded-[8px] border border-[#e5e5e5] bg-white p-4 text-[#202020] shadow-[0_4px_12px_rgba(0,0,0,0.08),0_16px_32px_rgba(0,0,0,0.08)] [&>[aria-hidden=true]]:border-t [&>[aria-hidden=true]]:border-l [&>[aria-hidden=true]]:border-[#e5e5e5] [&>[aria-hidden=true]]:bg-white [&>[aria-hidden=true]]:fill-white"
-      >
-        <span className="text-sm leading-5 font-medium">{t("extensions.mcp_status")}</span>
-        <span className="whitespace-pre-wrap wrap-break-word text-[13px] leading-5">{message}</span>
-      </TooltipContent>
-    </Tooltip>
+          <span className="whitespace-pre-wrap wrap-break-word text-[13px] leading-5">{message}</span>
+        </TooltipContent>
+      </Tooltip>
+    </PublicPart>
   );
 }
 
@@ -2426,19 +2981,31 @@ export function LibraryEmptyState(props: {
       || t(category === "skill" ? "extensions.empty_skill_hint" : category === "plugin" ? "extensions.empty_plugin_hint" : category === "model" ? "extensions.empty_model_hint" : "extensions.empty_all_hint");
   const addKind = libraryAddKindsForFilter(category)[0];
   return (
-    <div className="flex flex-col items-center gap-3 rounded-[10px] border border-dashed border-dls-border bg-dls-surface px-6 py-12 text-center">
-      <h2 className="text-[15px] font-medium text-dls-text">{title}</h2>
-      <p className="max-w-md text-[13px] text-dls-secondary">{description}</p>
-      {props.searching ? (
-        <Button variant="outline" onClick={props.onClearSearch}>{t("extensions.clear_filters")}</Button>
-      ) : props.onRefresh ? (
-        <Button variant="outline" onClick={props.onRefresh}>{t("common.refresh")}</Button>
-      ) : props.onOpenCloudAccount && category !== "all" ? (
-        <Button variant="outline" onClick={props.onOpenCloudAccount}>{t("extensions.open_cloud_account")}</Button>
-      ) : props.onAdd && addKind ? (
-        <LibraryAddControl kinds={[addKind]} onSelect={() => props.onAdd?.()} />
-      ) : null}
-    </div>
+    <PublicPart path="library.inventory.empty" value={{
+      title, category, searching: props.searching, failed: Boolean(props.error), unavailable: Boolean(props.cloudIssue),
+    }}>
+      {({ title }) => (
+        <div className="flex flex-col items-center gap-3 rounded-[10px] border border-dashed border-dls-border bg-dls-surface px-6 py-12 text-center">
+          <h2 className="text-[15px] font-medium text-dls-text">{title}</h2>
+          <p className="max-w-md text-[13px] text-dls-secondary">{description}</p>
+          {props.searching ? (
+            <PublicPart path="library.inventory.empty.clear" value={{ label: t("extensions.clear_filters"), invoke: props.onClearSearch }}>
+              {({ label, invoke }) => <Button variant="outline" onClick={invoke}>{label}</Button>}
+            </PublicPart>
+          ) : props.onRefresh ? (
+            <PublicPart path="library.inventory.empty.refresh" value={{ label: t("common.refresh") }}>
+              {({ label }) => <Button variant="outline" onClick={props.onRefresh}>{label}</Button>}
+            </PublicPart>
+          ) : props.onOpenCloudAccount && category !== "all" ? (
+            <PublicPart path="library.inventory.empty.account" value={{ label: t("extensions.open_cloud_account") }}>
+              {({ label }) => <Button variant="outline" onClick={props.onOpenCloudAccount}>{label}</Button>}
+            </PublicPart>
+          ) : props.onAdd && addKind ? (
+            <LibraryAddControl kinds={[addKind]} onSelect={() => props.onAdd?.()} />
+          ) : null}
+        </div>
+      )}
+    </PublicPart>
   );
 }
 
@@ -2446,12 +3013,13 @@ export type LibraryRow = {
   key: string;
   section: LibrarySection;
   taxonomy: ExtensionTaxonomy;
+  sortName?: string;
   searchText: string;
   needsSignIn?: boolean;
   node: ReactNode;
 };
 
-const librarySectionOrder: LibrarySection[] = ["mac", "mine", "openwork"];
+const librarySort = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
 
 function librarySectionLabel(section: LibrarySection) {
   switch (section) {
@@ -2464,15 +3032,13 @@ function librarySectionLabel(section: LibrarySection) {
   }
 }
 
-function LibrarySectionHeader(props: { section: LibrarySection; label: string; meta?: string | null }) {
+function LibrarySectionHeader(props: { section: LibrarySection; label: string; locked?: boolean }) {
   return (
-    <div className="flex items-center justify-between gap-3 border-b border-dls-border pb-1.5">
-      <h2 className="flex items-center gap-1.5 text-xs font-medium text-dls-text">
-        {props.section === "mac" ? <Laptop size={12} /> : null}
-        {props.label}
-      </h2>
-      {props.meta ? <span data-library-section-meta={props.section} className="text-xs text-dls-secondary">{props.meta}</span> : null}
-    </div>
+    <PublicPart path="library.inventory.section.heading" value={{ section: props.section, label: props.label, locked: Boolean(props.locked) }}>
+      {({ label }) => (
+        <h2 className={props.locked ? "border-b border-dls-border pb-1.5 text-[13px] font-semibold" : "sr-only"}>{label}</h2>
+      )}
+    </PublicPart>
   );
 }
 
@@ -2484,19 +3050,21 @@ const lockedLibraryPreviews: Array<{ name: string; description: string; iconSrc:
 
 function LibrarySignUpBanner(props: { onSignUp?: () => void }) {
   return (
-    <CloudSignInBanner
-      testId="library-sign-up-banner"
-      message={t("extensions.sign_up_banner")}
-      onSignIn={props.onSignUp}
-      media={lockedLibraryPreviews.map((preview) => {
-        const src = resolveExtensionIconUrl({ iconSrc: preview.iconSrc });
-        return (
-          <span key={preview.name} className="flex size-7 items-center justify-center rounded-lg border border-dls-border bg-dls-surface">
-            {src ? <img src={src} alt="" width={16} height={16} loading="lazy" className="block" /> : null}
-          </span>
-        );
-      })}
-    />
+    <PublicPart path="library.inventory.signUp" value={{}}>
+      <CloudSignInBanner
+        testId="library-sign-up-banner"
+        message={t("extensions.sign_up_banner")}
+        onSignIn={props.onSignUp}
+        media={lockedLibraryPreviews.map((preview) => {
+          const src = resolveExtensionIconUrl({ iconSrc: preview.iconSrc });
+          return (
+            <span key={preview.name} className="flex size-7 items-center justify-center rounded-lg border border-dls-border bg-dls-surface">
+              {src ? <img src={src} alt="" width={16} height={16} loading="lazy" className="block" /> : null}
+            </span>
+          );
+        })}
+      />
+    </PublicPart>
   );
 }
 
@@ -2505,11 +3073,11 @@ export function LibraryInventory(props: {
   loading: boolean;
   filter: ExtensionInventoryFilter;
   search?: string;
-  sectionMeta?: Partial<Record<LibrarySection, string | null>>;
   onlyNeedsSignIn?: boolean;
   signedOut?: boolean;
   onSignUp?: () => void;
   emptyState?: ReactNode;
+  suggestions?: ReactNode;
 }) {
   const needle = props.search?.trim().toLowerCase() ?? "";
   const category = primaryLibraryFilter(props.filter);
@@ -2517,58 +3085,74 @@ export function LibraryInventory(props: {
     matchesExtensionFilter(category, row.taxonomy)
     && (!props.onlyNeedsSignIn || row.needsSignIn === true)
     && (!needle || row.searchText.toLowerCase().includes(needle)));
-  const sections = librarySectionOrder
-    .map((section) => ({ section, rows: visible.filter((row) => row.section === section) }))
-    .filter((entry) => entry.rows.length > 0);
-  const containerClassName = "flex flex-col [&>div]:border-b [&>div]:border-dls-border/60";
-  const showLocked = props.signedOut === true && category === "all" && !needle && !props.onlyNeedsSignIn;
+  const installedCount = visible.length;
+  if (props.signedOut && category === "connection" && !props.onlyNeedsSignIn) {
+    for (const preview of lockedLibraryPreviews) {
+      const searchText = `${preview.name} ${preview.description}`;
+      if (!searchText.toLowerCase().includes(needle) || visible.some(row => row.sortName === preview.name)) continue;
+      visible.push({
+        key: `preview:${preview.name}`, section: "openwork", taxonomy: "connection", sortName: preview.name, searchText,
+        node: (
+          <div data-library-locked={preview.name}>
+            <PublicPart path="library.inventory.preview" value={{ disabled: !props.onSignUp }}>
+              <ExtensionCard {...preview} taxonomy="connection" disabled={!props.onSignUp} onClick={props.onSignUp}
+                nextActionLabel={props.onSignUp ? t("extensions.row_chip_sign_in") : undefined}
+                statusChip={{ label: t("extensions.row_chip_sign_in"), tone: "attention" }} />
+            </PublicPart>
+          </div>
+        ),
+      });
+    }
+  }
+  visible.sort((a, b) => librarySort.compare(a.sortName ?? a.searchText, b.sortName ?? b.searchText));
+  const sourceRuns: { section: LibrarySection; rows: LibraryRow[] }[] = [];
+  for (const row of visible) {
+    const last = sourceRuns.at(-1);
+    if (last?.section === row.section) last.rows.push(row);
+    else sourceRuns.push({ section: row.section, rows: [row] });
+  }
+  const containerClassName = category === "skill" ? "flex flex-col gap-0.5" : "grid grid-cols-1 gap-x-8 [&>div]:min-w-0 [&>div]:border-b [&>div]:border-dls-border/60";
 
   return (
     <div className="space-y-6">
-      {props.signedOut ? <LibrarySignUpBanner onSignUp={props.onSignUp} /> : null}
-      {sections.length === 0 && props.loading ? (
-        <div className="flex flex-col gap-2">
-          {[0, 1, 2].map((index) => (
-            <Skeleton key={index} className="h-[42px] rounded-lg" />
-          ))}
-        </div>
-      ) : sections.length === 0 && !showLocked ? props.emptyState ?? null : (
-        <div>
-          <div className="space-y-6">
-            {sections.map(({ section, rows }) => (
-              <div key={section} data-library-section={section}>
-                <LibrarySectionHeader section={section} label={librarySectionLabel(section)} meta={props.sectionMeta?.[section]} />
-                <div className={containerClassName}>
-                  {rows.map((row) => (
-                    <div key={row.key} data-library-row-key={row.key}>{row.node}</div>
-                  ))}
-                </div>
-              </div>
+      <PublicPart path="library.inventory" value={{
+        category, searching: Boolean(needle), onlyNeedsSignIn: Boolean(props.onlyNeedsSignIn),
+        count: installedCount, loading: props.loading, signedOut: Boolean(props.signedOut),
+      }}>
+        {visible.length === 0 && props.loading ? (
+          <div className="flex flex-col gap-2">
+            {[0, 1, 2].map((index) => (
+              <Skeleton key={index} className="h-[42px] rounded-lg" />
             ))}
-            {showLocked ? (
-              <div data-library-section="locked">
-                <LibrarySectionHeader section="openwork" label={t("extensions.section_openwork_locked")} />
+          </div>
+        ) : visible.length === 0 ? props.emptyState ?? null : (
+          <div>
+            <div className="space-y-5">
+              {visible.length > 0 && (
                 <div className={containerClassName}>
-                  {lockedLibraryPreviews.map((preview) => (
-                    <div key={preview.name} className="opacity-60" data-library-locked={preview.name}>
-                      <ExtensionCard
-                        name={preview.name}
-                        description={preview.description}
-                        iconSrc={preview.iconSrc}
-                        taxonomy="connection"
-                        disabled
-                        statusChip={{ label: t("extensions.row_chip_sign_in"), tone: "attention" }}
-                        trailing={<Lock size={13} className="text-dls-secondary" aria-label={t("extensions.row_locked")} />}
-                      />
-                    </div>
+                  {sourceRuns.map(({ section, rows }) => (
+                    <PublicPart key={rows[0]?.key} path="library.inventory.section" value={{
+                      section, count: rows.length,
+                      slots: {
+                        heading: <LibrarySectionHeader section={section} label={librarySectionLabel(section)} />,
+                        rows: rows.map(row => (
+                          <div key={row.key} data-library-row-key={row.key} data-library-section={section}>
+                            <LibraryRowSource.Provider value={librarySectionLabel(section)}>{row.node}</LibraryRowSource.Provider>
+                          </div>
+                        )),
+                      },
+                    }}>
+                      {({ slots }) => <>{slots.heading}{slots.rows}</>}
+                    </PublicPart>
                   ))}
                 </div>
-                <p className="mt-2.5 px-0.5 text-xs text-dls-secondary">{t("extensions.locked_more")}</p>
-              </div>
-            ) : null}
+              )}
+              {props.suggestions}
+            </div>
           </div>
-        </div>
-      )}
+        )}
+      </PublicPart>
+      {props.signedOut ? <LibrarySignUpBanner onSignUp={props.onSignUp} /> : null}
     </div>
   );
 }
@@ -2598,63 +3182,73 @@ function McpConfiguredServerDetails(props: McpConfiguredServerDetailsProps) {
   return (
     <div className="space-y-3 rounded-xl border border-dls-border bg-dls-surface px-4 py-3">
       <div className="flex items-center gap-2">
-        <span className="rounded-md border border-dls-border bg-dls-surface px-2 py-0.5 text-[10px] font-medium text-dls-text">
-          {t("mcp.cap_tools")}
-        </span>
+        <PublicPart path="library.mcp.capability" value={{ kind: "tools", label: t("mcp.cap_tools") }}>
+          {({ label }) => <span className="rounded-md border border-dls-border bg-dls-surface px-2 py-0.5 text-[10px] font-medium text-dls-text">{label}</span>}
+        </PublicPart>
         {props.entry.config.type === "remote" ? (
-          <span className="rounded-md border border-dls-border bg-dls-surface px-2 py-0.5 text-[10px] font-medium text-dls-text">
-            {t("mcp.cap_signin")}
-          </span>
+          <PublicPart path="library.mcp.capability" value={{ kind: "signIn", label: t("mcp.cap_signin") }}>
+            {({ label }) => <span className="rounded-md border border-dls-border bg-dls-surface px-2 py-0.5 text-[10px] font-medium text-dls-text">{label}</span>}
+          </PublicPart>
         ) : null}
       </div>
       {props.errorInfo ? <div className="rounded-lg border border-red-6 bg-red-2 px-3 py-2 text-xs text-red-11">{props.errorInfo}</div> : null}
       {props.entry.managedOAuth?.status === "reconnect_required" && props.entry.managedOAuth.lastError ? (
-        <div
-          data-testid="mcp-managed-reconnect-reason"
-          className="rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs text-foreground"
-        >
-          {props.entry.managedOAuth.lastError}
-        </div>
+        <PublicPart path="library.mcp.reconnectReason" value={{}}>
+          <div
+            data-testid="mcp-managed-reconnect-reason"
+            className="rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs text-foreground"
+          >
+            {props.entry.managedOAuth.lastError}
+          </div>
+        </PublicPart>
       ) : null}
-      <details className="group">
-        <summary className="flex cursor-pointer list-none items-center gap-1.5 text-[11px] text-dls-secondary transition-colors hover:text-dls-text">
-          <Code2 size={11} />
-          {t("mcp.technical_details")}
-          <ChevronDown size={10} className="transition-transform group-open:rotate-180" />
-        </summary>
-        <div className="mt-1.5 break-all rounded-lg bg-dls-hover px-3 py-2 font-mono text-[11px] text-dls-secondary">
-          {props.entry.config.type === "remote" ? props.entry.config.url : props.entry.config.command?.join(" ")}
-        </div>
-      </details>
+      <PublicPart path="library.mcp.details" value={{ label: t("mcp.technical_details"), remote: props.entry.config.type === "remote" }}>
+        {({ label }) => (
+          <details className="group">
+            <summary className="flex cursor-pointer list-none items-center gap-1.5 text-[11px] text-dls-secondary transition-colors hover:text-dls-text">
+              <Code2 size={11} />
+              {label}
+              <ChevronDown size={10} className="transition-transform group-open:rotate-180" />
+            </summary>
+            <div className="mt-1.5 break-all rounded-lg bg-dls-hover px-3 py-2 font-mono text-[11px] text-dls-secondary">
+              {props.entry.config.type === "remote" ? props.entry.config.url : props.entry.config.command?.join(" ")}
+            </div>
+          </details>
+        )}
+      </PublicPart>
       <McpConfiguredServerAuthActions {...props} />
       <div className="flex justify-end gap-2 pt-1">
         {props.onToggleEnabled && props.entry.source !== "config.global" ? (
+          <PublicPart path="library.mcp.toggle" value={{ enabled: props.entry.config.enabled !== false, disabled: props.busy || props.togglingMcp === props.entry.name }}>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={props.busy || props.togglingMcp === props.entry.name}
+              onClick={(event) => {
+                event.stopPropagation();
+                if (props.togglingMcp) return;
+                const next = props.entry.config.enabled !== false ? false : true;
+                props.onToggleBusy(props.entry.name);
+                void Promise.resolve(props.onToggleEnabled?.(props.entry.name, next)).finally(() => props.onToggleBusy(null));
+              }}
+            >
+              <Power size={13} />
+              {props.entry.config.enabled === false ? t("mcp.enable_app") : t("mcp.disable_app")}
+            </Button>
+          </PublicPart>
+        ) : null}
+        <PublicPart path="library.mcp.remove" value={{}}>
           <Button
-            variant="outline"
+            variant="destructive"
             size="sm"
-            disabled={props.busy || props.togglingMcp === props.entry.name}
             onClick={(event) => {
               event.stopPropagation();
-              if (props.togglingMcp) return;
-              const next = props.entry.config.enabled !== false ? false : true;
-              props.onToggleBusy(props.entry.name);
-              void Promise.resolve(props.onToggleEnabled?.(props.entry.name, next)).finally(() => props.onToggleBusy(null));
+              props.onRemove(props.entry.name);
             }}
           >
-            <Power size={13} />
-            {props.entry.config.enabled === false ? t("mcp.enable_app") : t("mcp.disable_app")}
+            {t("mcp.remove_app")}
           </Button>
-        ) : null}
-        <Button
-          variant="destructive"
-          size="sm"
-          onClick={(event) => {
-            event.stopPropagation();
-            props.onRemove(props.entry.name);
-          }}
-        >
-          {t("mcp.remove_app")}
-        </Button>
+        </PublicPart>
       </div>
     </div>
   );
@@ -2667,14 +3261,16 @@ function McpConfiguredServerAuthActions(props: McpConfiguredServerDetailsProps) 
       <>
         <div className="flex items-center justify-between gap-3 pt-1">
           <div className="text-xs text-dls-secondary">{t("mcp.logout_label")}</div>
-          <Button
-            data-testid="mcp-managed-auth-action"
-            size="sm"
-            disabled={props.busy}
-            onClick={() => props.onAuthorize(props.entry)}
-          >
-            {props.status === "reconnect_required" ? t("mcp.action_reconnect") : t("mcp.login_action")}
-          </Button>
+          <PublicPart path="library.mcp.signIn" value={{ reconnect: props.status === "reconnect_required", disabled: props.busy }}>
+            <Button
+              data-testid="mcp-managed-auth-action"
+              size="sm"
+              disabled={props.busy}
+              onClick={() => props.onAuthorize(props.entry)}
+            >
+              {props.status === "reconnect_required" ? t("mcp.action_reconnect") : t("mcp.login_action")}
+            </Button>
+          </PublicPart>
         </div>
         <div className="text-[11px] text-dls-secondary/70">{t("mcp.login_hint")}</div>
       </>
@@ -2684,14 +3280,16 @@ function McpConfiguredServerAuthActions(props: McpConfiguredServerDetailsProps) 
     <>
       <div className="flex items-center justify-between gap-3 pt-1">
         <div className="text-xs text-dls-secondary">{t("mcp.logout_label")}</div>
-        <Button
-          variant="destructive"
-          size="sm"
-          disabled={props.busy || props.logoutBusy}
-          onClick={() => props.onRequestLogout(props.entry.name)}
-        >
-          {props.logoutBusy && props.logoutTarget === props.entry.name ? t("mcp.logout_working") : t("mcp.logout_action")}
-        </Button>
+        <PublicPart path="library.mcp.signOut" value={{ busy: props.logoutBusy && props.logoutTarget === props.entry.name, disabled: props.busy || props.logoutBusy }}>
+          <Button
+            variant="destructive"
+            size="sm"
+            disabled={props.busy || props.logoutBusy}
+            onClick={() => props.onRequestLogout(props.entry.name)}
+          >
+            {props.logoutBusy && props.logoutTarget === props.entry.name ? t("mcp.logout_working") : t("mcp.logout_action")}
+          </Button>
+        </PublicPart>
       </div>
       <div className="text-[11px] text-dls-secondary/70">{t("mcp.logout_hint")}</div>
     </>
@@ -2711,90 +3309,112 @@ export function McpAdvancedConfigSection(props: {
   onReveal: () => Promise<void>;
   onAddMcp?: () => void;
 }) {
+  const scopeButton = (scope: ConfigScope, label: string) => (
+    <button
+      type="button"
+      className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+        props.configScope === scope
+          ? "bg-dls-active text-dls-text"
+          : "text-dls-secondary hover:bg-dls-hover hover:text-dls-text"
+      }`}
+      onClick={() => props.onScopeChange(scope)}
+    >
+      {label}
+    </button>
+  );
   return (
     <div className="mt-6 overflow-hidden rounded-xl border border-dls-border bg-dls-surface">
-      <button type="button" aria-expanded={props.open} className="flex w-full items-center justify-between px-5 py-4 transition-colors hover:bg-dls-hover" onClick={props.onToggle}>
-        <div className="flex items-center gap-3">
-          <Settings2 size={16} className="text-dls-secondary" />
-          <div className="text-left">
-            <div className="text-sm font-medium text-dls-text">{t("mcp.advanced_settings")}</div>
-            <div className="text-xs text-dls-secondary">{t("mcp.advanced_settings_hint")}</div>
-          </div>
-        </div>
-        <div className={`transition-transform ${props.open ? "rotate-180" : ""}`}>
-          <ChevronDown size={16} className="text-dls-secondary" />
-        </div>
-      </button>
+      <PublicPart path="library.mcp.advanced" value={{ label: t("mcp.advanced_settings"), Icon: Settings2, expanded: props.open }}>
+        {({ label, Icon }) => (
+          <button type="button" aria-expanded={props.open} className="flex w-full items-center justify-between px-5 py-4 transition-colors hover:bg-dls-hover" onClick={props.onToggle}>
+            <div className="flex items-center gap-3">
+              <Icon size={16} className="text-dls-secondary" />
+              <div className="text-left">
+                <div className="text-sm font-medium text-dls-text">{label}</div>
+                <div className="text-xs text-dls-secondary">{t("mcp.advanced_settings_hint")}</div>
+              </div>
+            </div>
+            <div className={`transition-transform ${props.open ? "rotate-180" : ""}`}>
+              <ChevronDown size={16} className="text-dls-secondary" />
+            </div>
+          </button>
+        )}
+      </PublicPart>
       {props.open ? (
         <div className="animate-in fade-in slide-in-from-top-1 space-y-4 border-t border-dls-border px-5 py-4 duration-200">
           <div className="flex flex-col gap-2">
-            <div className="text-xs text-dls-secondary">{t("mcp.custom_app_cta_hint")}</div>
+            <PublicPart path="library.mcp.advanced.guidance" value={{ label: t("mcp.custom_app_cta_hint") }}>
+              {({ label }) => <div className="text-xs text-dls-secondary">{label}</div>}
+            </PublicPart>
             <div className="flex flex-wrap items-center gap-2">
               {props.onAddMcp ? (
-                <Button variant="outline" onClick={props.onAddMcp}>
-                  <Plus size={14} />
-                  {t("extensions.add_workspace_mcp")}
-                </Button>
+                <PublicPart path="library.mcp.advanced.add" value={{ label: t("extensions.add_workspace_mcp"), Icon: Plus }}>
+                  {({ label, Icon }) => (
+                    <Button variant="outline" onClick={props.onAddMcp}>
+                      <Icon size={14} />
+                      {label}
+                    </Button>
+                  )}
+                </PublicPart>
               ) : null}
             </div>
           </div>
           <div className="flex items-center gap-1.5">
-            <McpConfigScopeButton scope="project" activeScope={props.configScope} onScopeChange={props.onScopeChange} />
-            <McpConfigScopeButton scope="global" activeScope={props.configScope} onScopeChange={props.onScopeChange} />
+            <PublicPart path="library.mcp.advanced.scope.project" value={{ selected: props.configScope === "project", label: t("mcp.scope_project") }}>
+              {({ label }) => scopeButton("project", label)}
+            </PublicPart>
+            <PublicPart path="library.mcp.advanced.scope.global" value={{ selected: props.configScope === "global", label: t("mcp.scope_global") }}>
+              {({ label }) => scopeButton("global", label)}
+            </PublicPart>
           </div>
-          <div className="flex flex-col gap-1 text-xs">
-            <div className="text-dls-secondary">{t("mcp.config_file")}</div>
-            <div className="truncate font-mono text-[11px] text-dls-secondary/80">
-              {props.activeConfig?.path ?? t("mcp.config_not_loaded")}
-            </div>
-          </div>
+          <PublicPart path="library.mcp.advanced.file" value={{ scope: props.configScope, label: t("mcp.config_file"), state: !props.activeConfig ? "unknown" : props.activeConfig.exists ? "available" : "missing" }}>
+            {({ label }) => (
+              <div className="flex flex-col gap-1 text-xs">
+                <div className="text-dls-secondary">{label}</div>
+                <div className="truncate font-mono text-[11px] text-dls-secondary/80">
+                  {props.activeConfig?.path ?? t("mcp.config_not_loaded")}
+                </div>
+              </div>
+            )}
+          </PublicPart>
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2">
-              <Button variant="outline" onClick={() => void props.onReveal()} disabled={!props.canRevealConfig}>
-                {props.revealBusy ? (
-                  <>
-                    <Loader2 size={14} className="animate-spin" />
-                    {t("mcp.opening_label")}
-                  </>
-                ) : (
-                  <>
-                    <FolderOpen size={14} />
-                    {props.revealLabel}
-                  </>
+              <PublicPart path="library.mcp.advanced.reveal" value={{ scope: props.configScope, busy: props.revealBusy, disabled: !props.canRevealConfig }}>
+                <Button variant="outline" onClick={() => void props.onReveal()} disabled={!props.canRevealConfig}>
+                  {props.revealBusy ? (
+                    <>
+                      <Loader2 size={14} className="animate-spin" />
+                      {t("mcp.opening_label")}
+                    </>
+                  ) : (
+                    <>
+                      <FolderOpen size={14} />
+                      {props.revealLabel}
+                    </>
+                  )}
+                </Button>
+              </PublicPart>
+              <PublicPart path="library.mcp.advanced.docs" value={{ label: t("mcp.docs_link"), Icon: ExternalLink }}>
+                {({ label, Icon }) => (
+                  <a href="https://opencode.ai/docs/mcp-servers/" target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-xs text-dls-secondary transition-colors hover:text-dls-text">
+                    {label}
+                    <Icon size={11} />
+                  </a>
                 )}
-              </Button>
-              <a href="https://opencode.ai/docs/mcp-servers/" target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-xs text-dls-secondary transition-colors hover:text-dls-text">
-                {t("mcp.docs_link")}
-                <ExternalLink size={11} />
-              </a>
+              </PublicPart>
             </div>
             {props.activeConfig && props.activeConfig.exists === false ? <div className="text-[11px] text-dls-secondary">{t("mcp.file_not_found")}</div> : null}
           </div>
-          {props.configError ? <div className="text-xs text-red-11">{props.configError}</div> : null}
+          {props.configError ? (
+            <PublicPart path="library.mcp.advanced.error" value={{ scope: props.configScope }}>
+              <div className="text-xs text-red-11">{props.configError}</div>
+            </PublicPart>
+          ) : null}
         </div>
       ) : null}
     </div>
   );
 }
 
-function McpConfigScopeButton(props: {
-  scope: ConfigScope;
-  activeScope: ConfigScope;
-  onScopeChange: (scope: ConfigScope) => void;
-}) {
-  return (
-    <button
-      type="button"
-      className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
-        props.activeScope === props.scope
-          ? "bg-dls-active text-dls-text"
-          : "text-dls-secondary hover:bg-dls-hover hover:text-dls-text"
-      }`}
-      onClick={() => props.onScopeChange(props.scope)}
-    >
-      {props.scope === "project" ? t("mcp.scope_project") : t("mcp.scope_global")}
-    </button>
-  );
-}
-
-export default McpView;
+export { AccountScopedMcpView as McpView };
+export default AccountScopedMcpView;

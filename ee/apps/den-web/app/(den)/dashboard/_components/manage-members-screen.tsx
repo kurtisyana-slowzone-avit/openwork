@@ -1,8 +1,12 @@
 "use client";
 
+import { PublicPart } from "@openwork/ui/modules";
+import { memberPage } from "./member-page";
+import { billingInvitation, clearBillingInvitation, saveBillingInvitation } from "../_lib/billing-recovery";
+import { dashboardLocation, isAppDashboard, replaceDashboardLocation } from "../../_lib/dashboard-host";
 import { Dialog } from "@base-ui/react/dialog";
 import { useRouter, useSearchParams } from "next/navigation";
-import { type ElementType, type ReactNode, useEffect, useMemo, useState } from "react";
+import { type ElementType, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2,
   Circle,
@@ -17,6 +21,7 @@ import {
   canRefreshInvitationRole,
   assignableOrgRole,
   getOrgAccessFlags,
+  getBillingRoute,
   getMembersRolesRoute,
   getMembersRoute,
   getMembersTeamsRoute,
@@ -26,7 +31,7 @@ import {
   type DenOrgMember,
   permissionLockReason,
 } from "../../_lib/den-org";
-import { type OrgLimitError, type OrgPaymentRequiredError, getOrgLimitError, getOrgPaymentRequiredError } from "../../_lib/den-flow";
+import { type OrgLimitError, type OrgPaymentRequiredError, formatMoneyMinor, getOrgLimitError, getOrgPaymentRequiredError } from "../../_lib/den-flow";
 import { buildDenFeedbackUrl } from "../../_lib/feedback";
 import { OrgLimitDialog } from "../../_components/org-limit-dialog";
 import { desktopPolicyScreenRemoved } from "../_lib/desktop-policy-screen-rollout";
@@ -116,6 +121,7 @@ export function ManageMembersScreen({ section }: { section: MembersSection }) {
     startSeatCheckout,
     cancelInvitation,
     getInvitationLink,
+    createPasswordResetLink,
     updateMemberRole,
     removeMember,
     setMemberOpenWorkWeb,
@@ -132,14 +138,17 @@ export function ManageMembersScreen({ section }: { section: MembersSection }) {
   const memberRoleLane = "flex w-36 @2xl:w-44";
   const memberJoinedLane = "hidden w-28 @2xl:block";
   const memberWebLane = "flex w-8 @3xl:w-28";
-  const visibleMembers = (orgContext?.members ?? []).filter((member) => `${member.user.name} ${member.user.email}`.toLocaleLowerCase().includes(memberFilter.trim().toLocaleLowerCase()));
+  const [pageIndex, setPageIndex] = useState(0);
+  const { rows: visibleMembers, page, pages } = memberPage(orgContext?.members ?? [], memberFilter, pageIndex);
   const visibleTeams = (orgContext?.teams ?? []).filter((team) => team.name.toLocaleLowerCase().includes(teamFilter.trim().toLocaleLowerCase()));
   const [pageError, setPageError] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
-  const [showInviteForm, setShowInviteForm] = useState(false);
+  const draft = section === "members" ? billingInvitation() : null;
+  const sendingInvite = useRef(false);
+  const [showInviteForm, setShowInviteForm] = useState(Boolean(draft));
   const [savedInvitationLink, setSavedInvitationLink] = useState<{ copied: boolean; error: string | null }>({ copied: false, error: null });
-  const [inviteEmail, setInviteEmail] = useState("");
-  const [inviteRole, setInviteRole] = useState("member");
+  const [inviteEmail, setInviteEmail] = useState(draft?.email ?? "");
+  const [inviteRole, setInviteRole] = useState(draft?.role ?? "member");
   const [teamRoleDraft, setTeamRoleDraft] = useState("member");
   const [editingMemberTeamsId, setEditingMemberTeamsId] = useState<string | null>(null);
   const [permissionsMemberId, setPermissionsMemberId] = useState<string | null>(null);
@@ -200,7 +209,7 @@ export function ManageMembersScreen({ section }: { section: MembersSection }) {
     lockReasons: grantLocks,
   });
   const inviteTeamPicker = access.canManageTeams && (orgContext?.teams.length ?? 0) > 0;
-  const [inviteTeamId, setInviteTeamId] = useState("");
+  const [inviteTeamId, setInviteTeamId] = useState(draft?.teamId ?? "");
   const agentPermissionsColumn = Boolean(orgContext && access.canViewAgentPermissions);
   const agentPolicies = useAgentPermissions(orgContext?.organization.id ?? "", agentPermissionsColumn && Boolean(orgContext?.organization.id));
   const teamListColumns = teamsListColumns({ agentPermissions: agentPermissionsColumn });
@@ -232,7 +241,13 @@ export function ManageMembersScreen({ section }: { section: MembersSection }) {
     [activeOrg],
   );
 
+  function reviewBilling() {
+    saveBillingInvitation({ email: inviteEmail, role: inviteRole, teamId: inviteTeamId });
+    router.push(`${getBillingRoute(orgSlug)}?plan=team&addPeople=1`);
+  }
+
   function resetInviteForm() {
+    clearBillingInvitation();
     setFormError(null);
     dismissInvitationSavedWithoutEmail();
     setSavedInvitationLink({ copied: false, error: null });
@@ -274,7 +289,7 @@ export function ManageMembersScreen({ section }: { section: MembersSection }) {
   }
 
   async function handleCopyInstallLink() {
-    const url = installPageUrl();
+    const url = isAppDashboard() ? new URL("/install", dashboardLocation()).href : installPageUrl();
     setPageError(null);
     setInstallLinkShareUrl(null);
     setInstallLinkShareCopied(false);
@@ -305,10 +320,10 @@ export function ManageMembersScreen({ section }: { section: MembersSection }) {
   }
 
   useEffect(() => {
-    if (!access.canManageRoles) {
+    if (orgContext && !access.canManageRoles) {
       setInviteRole("member");
     }
-  }, [access.canManageRoles]);
+  }, [access.canManageRoles, orgContext]);
 
   useEffect(() => {
     if (!orgContext || !editTeamRequested || section !== "teams") return;
@@ -321,16 +336,18 @@ export function ManageMembersScreen({ section }: { section: MembersSection }) {
         setTeamMemberDraft(team.memberIds);
       }
     }
-    const url = new URL(window.location.href);
+    const url = new URL(dashboardLocation().href);
     url.searchParams.delete("editTeam");
-    window.history.replaceState(null, "", url);
+    replaceDashboardLocation(url);
   }, [orgContext, editTeamRequested, section, access.canManageTeams, access.canManageAdminTeams]);
 
   if (orgBusy && !orgContext) {
     return (
       <div className="mx-auto max-w-[1200px] px-6 py-8 md:px-8">
-        <DenSkeleton className="mb-6 h-6 w-28" />
-        <RowListSkeleton rows={5} />
+        <PublicPart path="dashboard.members.loading" value={{ collection: section }}>
+          <DenSkeleton className="mb-6 h-6 w-28" />
+          <RowListSkeleton rows={5} />
+        </PublicPart>
       </div>
     );
   }
@@ -338,13 +355,18 @@ export function ManageMembersScreen({ section }: { section: MembersSection }) {
   if (!orgContext || !activeOrg) {
     return (
       <div className="mx-auto max-w-[1200px] px-6 py-8 md:px-8">
-        <div className="rounded-[28px] border border-red-200 bg-red-50 px-6 py-4 text-[15px] text-red-700">
-          {orgError ?? "Organization details are unavailable."}
-        </div>
+        <PublicPart path="dashboard.members.unavailable" value={{ collection: section }}>
+          <div className="rounded-[28px] border border-red-200 bg-red-50 px-6 py-4 text-[15px] text-red-700">
+            {orgError ?? "Organization details are unavailable."}
+          </div>
+        </PublicPart>
       </div>
     );
   }
 
+  const quote = seatBillingDialogError?.quote;
+  const canReviewBilling = isAppDashboard() && access.canViewBilling && canStartSeatCheckout;
+  const eligibleTeams = orgContext.teams.filter((team) => !team.managedByScim && (!team.grantsOrganizationAdmin || access.canManageAdminTeams));
   const emailDelivery = inviteEmailAvailability(orgContext.deploymentCapabilities);
   const savedInvitation = invitationSavedWithoutEmail?.organizationId === orgContext.organization.id ? invitationSavedWithoutEmail : null;
   const inviteForm = (
@@ -370,8 +392,17 @@ export function ManageMembersScreen({ section }: { section: MembersSection }) {
           className="grid gap-4"
           onSubmit={async (event) => {
             event.preventDefault();
+            if (sendingInvite.current) return;
+            sendingInvite.current = true;
             setFormError(null);
             try {
+              if (inviteTeamId && (!inviteTeamPicker || !eligibleTeams.some((team) => team.id === inviteTeamId))) {
+                setInviteTeamId("");
+                throw new Error("That team is no longer available. Review the invitation and try again.");
+              }
+              if (canChooseInviteRole && !inviteRoles.some((item) => item.value === inviteRole && !item.disabled)) {
+                throw new Error("That role is no longer available. Choose a role again.");
+              }
               const chosen = roles.find((role) => role.value === (canChooseInviteRole ? inviteRole : "member"));
               const state = chosen ? memberRoleStateAfter(chosen) : { role: "member", setId: null };
               const invited = await inviteMember({ email: inviteEmail, role: state.role, teamId: inviteTeamPicker ? inviteTeamId || null : undefined })
@@ -379,9 +410,16 @@ export function ManageMembersScreen({ section }: { section: MembersSection }) {
                   if (error instanceof InvitationEmailNotSentError) return { memberId: error.memberId, emailNotSent: error };
                   throw error;
                 });
+              clearBillingInvitation();
               if (chosen && state.setId) {
-                if (!invited.memberId) throw new Error(`${inviteEmail} was invited as a Member. Give them ${chosen.label} from their row once they show in the list.`);
-                await setMemberRole.mutateAsync({ memberId: invited.memberId, permissionSetId: state.setId });
+                const assigned = invited.memberId && await setMemberRole
+                  .mutateAsync({ memberId: invited.memberId, permissionSetId: state.setId })
+                  .then(() => true, () => false);
+                if (!assigned) {
+                  setPageError(`The invitation for ${inviteEmail} was saved. Check their role in Members and assign ${chosen.label} there.`);
+                  if (!invited.emailNotSent) resetInviteForm();
+                  return;
+                }
               }
               if (invited.emailNotSent) return;
               resetInviteForm();
@@ -401,6 +439,8 @@ export function ManageMembersScreen({ section }: { section: MembersSection }) {
               }
 
               setFormError(error instanceof Error ? error.message : "Could not invite member.");
+            } finally {
+              sendingInvite.current = false;
             }
           }}
         >
@@ -431,7 +471,7 @@ export function ManageMembersScreen({ section }: { section: MembersSection }) {
               <span className="text-[14px] font-medium text-gray-700">Team</span>
               <DenSelect aria-label="Team" value={inviteTeamId} onChange={(event) => setInviteTeamId(event.target.value)} menuWidth="trigger">
                 <option value="">No team</option>
-                {orgContext.teams.filter((team) => !team.managedByScim && (!team.grantsOrganizationAdmin || access.canManageAdminTeams)).map((team) => (
+                {eligibleTeams.map((team) => (
                   <option key={team.id} value={team.id} title={team.name}>
                     {team.name}
                     <span className="ml-1.5 font-normal text-gray-500">{team.grantsOrganizationAdmin || access.canViewPermissions ? teamRoleLabel(teamRoleState(team), roles) ?? BUILT_IN_ROLES.member.label : ""}</span>
@@ -602,7 +642,13 @@ export function ManageMembersScreen({ section }: { section: MembersSection }) {
         <DenButton size="sm" variant="secondary" icon={access.canInviteMembers ? Plus : Lock} disabled={!access.canInviteMembers} title={!access.canInviteMembers ? permissionLockReason("invitations.manage") : undefined} onClick={() => setShowInviteForm(true)}>Add member</DenButton>
       </div>
     : shownTab === "teams"
-      ? <DenButton size="sm" variant="secondary" icon={access.canManageTeams ? Plus : Lock} disabled={!access.canManageTeams} title={!access.canManageTeams ? permissionLockReason("teams.manage") : undefined} onClick={() => { resetTeamEditor(); setShowTeamForm((current) => !current); }}>Create team</DenButton>
+      ? <PublicPart path="dashboard.members.teams.create" value={{ label: "Create team", disabled: !access.canManageTeams }}>
+          {({ label }) => (
+            <DenButton size="sm" variant="secondary" icon={access.canManageTeams ? Plus : Lock} disabled={!access.canManageTeams}
+              title={!access.canManageTeams ? permissionLockReason("teams.manage") : undefined}
+              onClick={() => { resetTeamEditor(); setShowTeamForm((current) => !current); }}>{label}</DenButton>
+          )}
+        </PublicPart>
       : canCreateRole({ canManageTeams: access.canManageTeams, canManagePermissions: access.canManagePermissions })
         ? <DenButton size="sm" variant="secondary" icon={Plus} href={getNewRoleRoute(orgSlug)} data-testid="roles-create">Create role</DenButton>
         : <DenButton size="sm" variant="secondary" icon={Lock} disabled title={permissionLockReason("permissions.manage")}>Create role</DenButton>;
@@ -610,9 +656,13 @@ export function ManageMembersScreen({ section }: { section: MembersSection }) {
   return (
     <DashboardPageTemplate
       icon={Users}
-      title={SECTION_TITLES[section]}
+      title={(
+        <PublicPart path="dashboard.members.heading" value={{ title: SECTION_TITLES[section], collection: section }}>
+          {({ title }) => title}
+        </PublicPart>
+      )}
       description={null}
-      action={headerAction}
+      action={<PublicPart path="dashboard.members.actions" value={{ collection: section }}>{headerAction}</PublicPart>}
     >
       <OrgLimitDialog
         open={Boolean(limitDialogError)}
@@ -624,22 +674,30 @@ export function ManageMembersScreen({ section }: { section: MembersSection }) {
             ? `${limitDialogError.currentCount} of ${limitDialogError.limit} ${limitDialogError.limitType === "members" ? "users" : "workers"} are already in use.`
             : null
         }
-        actionLabel={limitDialogError?.limitType === "members" ? undefined : "Contact support"}
+        actionLabel={limitDialogError?.limitType === "members" ? "Review plans" : "Contact support"}
+        onAction={limitDialogError?.limitType === "members" && canReviewBilling ? reviewBilling : undefined}
         feedbackHref={limitDialogError?.limitType === "members" ? undefined : feedbackHref}
-        onClose={() => setLimitDialogError(null)}
+        onClose={() => {
+          setLimitDialogError(null);
+          if (isAppDashboard()) setShowInviteForm(true);
+        }}
       />
       <OrgLimitDialog
         open={Boolean(seatBillingDialogError)}
         eyebrow="Free plan limit"
         title="Upgrade to the Team plan"
-        message={`The Free plan is limited to ${seatBillingDialogError?.freeSeatCount ?? 5} users, counting pending invitations. Upgrade to the Team plan to invite more people. Team is $10 per user per month.`}
+        message={`The Free plan is limited to ${seatBillingDialogError?.freeSeatCount ?? 5} users, counting pending invitations. Upgrade to the Team plan to invite more people.${quote?.available ? ` Team is ${formatMoneyMinor(quote.unitAmount, quote.currency)} per user per ${quote.interval}.` : ""}`}
         detail={canStartSeatCheckout ? null : permissionLockReason("billing.manage")}
         closeLabel="Not now"
-        actionLabel="Upgrade to Team"
+        actionLabel={canReviewBilling ? "Review plans" : "Upgrade to Team"}
         actionLoading={mutationBusy === "seat-checkout"}
         actionDisabled={!canStartSeatCheckout}
-        onClose={() => setSeatBillingDialogError(null)}
+        onClose={() => {
+          setSeatBillingDialogError(null);
+          if (isAppDashboard()) setShowInviteForm(true);
+        }}
         onAction={() => {
+          if (canReviewBilling) return reviewBilling();
           if (!canStartSeatCheckout) {
             return;
           }
@@ -663,7 +721,7 @@ export function ManageMembersScreen({ section }: { section: MembersSection }) {
       {shownTab === "members" ? (
         <div>
           <MemberListToolbar
-            collection="members" value={memberFilter} onChange={setMemberFilter}
+            collection="members" value={memberFilter} onChange={value => { setMemberFilter(value); setPageIndex(0); }}
           />
 
           {installLinkShareUrl ? (
@@ -712,17 +770,42 @@ export function ManageMembersScreen({ section }: { section: MembersSection }) {
             </p>
           ) : null}
 
+          {pages > 1 ? (
+            <nav aria-label="Member pages" className="flex items-center justify-end gap-3 py-3">
+              <PublicPart path="dashboard.members.pagination.previous" value={{
+                label: "Previous", disabled: page === 0, invoke: () => { if (page > 0) setPageIndex(page - 1); },
+              }}>
+                {({ label, invoke }) => <DenButton variant="secondary" size="sm" disabled={page === 0} onClick={invoke}>{label}</DenButton>}
+              </PublicPart>
+              <span aria-live="polite" className="text-[13px]">Page {page + 1} of {pages}</span>
+              <PublicPart path="dashboard.members.pagination.next" value={{
+                label: "Next", disabled: page + 1 >= pages, invoke: () => { if (page + 1 < pages) setPageIndex(page + 1); },
+              }}>
+                {({ label, invoke }) => <DenButton variant="secondary" size="sm" disabled={page + 1 >= pages} onClick={invoke}>{label}</DenButton>}
+              </PublicPart>
+            </nav>
+          ) : null}
           <RowList label="Members" header={(
             <div data-testid="members-column-header">
               <RowListHeader lead="Member" menu>
                 <RowLaneLabel lane={memberRoleLane}>Role</RowLaneLabel>
-                <RowLaneLabel lane={memberJoinedLane}>Joined</RowLaneLabel>
+                <RowLaneLabel lane={memberJoinedLane}>
+                  <PublicPart path="dashboard.members.joinedHeading" value={{ label: "Joined" }}>
+                    {({ label }) => label}
+                  </PublicPart>
+                </RowLaneLabel>
                 {webPerMember ? <RowLaneLabel lane={memberWebLane}>Web</RowLaneLabel> : null}
               </RowListHeader>
             </div>
           )}>
 
-            {visibleMembers.length === 0 ? <p className="border-b border-[var(--den-list-line)] py-4 text-[13px] text-[var(--dls-text-secondary)]" role="status">{memberFilter.trim() ? "No members match your filter." : "No members yet."}</p> : null}
+            {visibleMembers.length === 0 ? (
+              <p className="border-b border-[var(--den-list-line)] py-4 text-[13px] text-[var(--dls-text-secondary)]" role="status">
+                <PublicPart path="dashboard.members.empty" value={{ filtered: !!memberFilter.trim(), label: memberFilter.trim() ? "No members match your filter." : "No members yet." }}>
+                  {({ label }) => label}
+                </PublicPart>
+              </p>
+            ) : null}
             {visibleMembers.map((member) => {
               const roleState = memberRoleState(member);
               const ownRole = memberRoleEntry(roleState, roles);
@@ -741,14 +824,34 @@ export function ManageMembersScreen({ section }: { section: MembersSection }) {
               const canResendInvitation = isInvited && canManageMemberGrants && canRefreshInvitationRole(member.role, access);
               const canTransferOwnershipToMember = access.canTransferOwnership && !isInvited && memberAccess.isAdmin;
               const canViewPermissions = !isInvited && canViewMemberPermissions(orgContext, member.id);
+              const canResetPassword = orgContext.canManageDeploymentServices && access.isAdmin && emailDelivery === "not_set_up"
+                && !orgContext.authMethods.sso && !isInvited && !member.isOwner && member.id !== orgContext.currentMember.id;
               const canOpenActions = member.isOwner
                 ? false
                 : isInvited
                   ? canResendInvitation || (access.canCancelInvitations && canManageMemberGrants)
-                  : access.canManageTeams || access.canRemoveMembers || canTransferOwnershipToMember || canViewPermissions;
+                  : canResetPassword || access.canManageTeams || access.canRemoveMembers || canTransferOwnershipToMember || canViewPermissions;
               const canChangeRole = access.canManageRoles && !member.isOwner && !isInvited && member.id !== orgContext.currentMember.id;
 
               const memberActions = [
+                ...(canResetPassword ? [{
+                  label: "Copy password reset link",
+                  disabled: mutationBusy === "member-password-reset",
+                  confirm: {
+                    title: `Copy a reset link for ${member.user.email}?`,
+                    description: "Anyone with the link can change this password for 15 minutes. Verify the person's identity and share the link privately.",
+                    action: "Copy reset link",
+                  },
+                  onSelect: async () => {
+                    setPageError(null);
+                    try {
+                      await copyTextWhenReady(createPasswordResetLink(member.id));
+                      toast({ title: "Reset link copied. It expires in 15 minutes." });
+                    } catch (error) {
+                      setPageError(error instanceof Error ? error.message : "Could not copy the reset link. Try again.");
+                    }
+                  },
+                }] : []),
                 ...(canResendInvitation && inviteId ? [{ label: "Copy invite link", onSelect: async () => { setPageError(null); try { await copyTextWhenReady(getInvitationLink(inviteId)); } catch (error) { setPageError(error instanceof Error ? error.message : "Could not copy the invite link."); } } }] : []),
                 ...(canResendInvitation ? [{ label: "Resend invite", disabled: mutationBusy === "invite-member", onSelect: async () => { try { await inviteMember({ email: member.user.email, role: assignableOrgRole(member.role) }); } catch (error) { setPageError(error instanceof Error ? error.message : "Could not resend invitation."); } } }] : []),
                 ...(isInvited && access.canCancelInvitations && canManageMemberGrants && inviteId ? [{ label: "Cancel invite", destructive: true, onSelect: async () => { try { await cancelInvitation(inviteId); } catch (error) { setPageError(error instanceof Error ? error.message : "Could not cancel invitation."); } } }] : []),
@@ -925,7 +1028,9 @@ export function ManageMembersScreen({ section }: { section: MembersSection }) {
 
             {visibleTeams.length === 0 ? (
               <div className="border-b border-[var(--den-list-line)] py-4 text-[13px] text-[var(--dls-text-secondary)]" role="status">
-                {teamFilter.trim() ? "No teams match your filter." : "No teams yet."}
+                <PublicPart path="dashboard.members.teams.empty" value={{ filtered: !!teamFilter.trim(), label: teamFilter.trim() ? "No teams match your filter." : "No teams yet." }}>
+                  {({ label }) => label}
+                </PublicPart>
               </div>
             ) : (
               visibleTeams.map((team) => {

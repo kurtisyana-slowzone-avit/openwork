@@ -15,6 +15,7 @@ import { jsonValidator, orgMemberRoute, paramValidator, resolveMemberTeamsMiddle
 import { forbiddenSchema, invalidRequestSchema, jsonResponse, notFoundSchema, unauthorizedSchema } from "../../openapi.js"
 import type { MemberTeamSummary } from "../../orgs.js"
 import { connectMcpAppHostServerName, projectedMcpToolName } from "./mcp-connections.js"
+import { registerCloudArtifactRoutes } from "./cloud-artifacts.js"
 import { PluginArchAuthorizationError, type PluginArchActorContext, resolvePluginArchConfigObjectRoles } from "./plugin-system/access.js"
 import { PluginArchRouteFailure } from "./plugin-system/store.js"
 import type { OrgRouteVariables } from "./shared.js"
@@ -70,6 +71,7 @@ const deployFailures = {
   409: jsonResponse("A Plugin already has this name, or the artifact changed since it was read.", deployError),
   413: jsonResponse("The artifact is too large.", deployError),
   422: jsonResponse("The source did not compile.", deployError),
+  503: jsonResponse("Drive could not read or save the artifact.", deployError),
 }
 
 const noNewTools: ResolveMcpAppTools = async (tools) => {
@@ -77,12 +79,12 @@ const noNewTools: ResolveMcpAppTools = async (tools) => {
   return []
 }
 
-async function deploy<T extends { Variables: OrgRouteVariables }>(c: Context<T>, write: (context: PluginArchActorContext, storageEnabled: boolean) => Promise<z.infer<typeof mcpAppSummarySchema>>) {
+async function deploy<T extends { Variables: OrgRouteVariables }>(c: Context<T>, write: (context: PluginArchActorContext) => Promise<z.infer<typeof mcpAppSummarySchema>>) {
   c.header("Cache-Control", "no-store")
   if (!env.appMcpServersEnabled) return c.json({ error: "not_found", message: "Artifacts built in OpenWork are turned off on this deployment." }, 404)
   const organizationContext = c.get("organizationContext")
   try {
-    const summary = await write({ organizationContext, memberTeams: c.get("memberTeams") ?? [], session: c.get("session") }, organizationContext.features.artifactStorage)
+    const summary = await write({ organizationContext, memberTeams: c.get("memberTeams") ?? [], session: c.get("session") })
     addAuditRequestResource(c, { type: "mcp_app", id: summary.appId, relationship: "target" })
     return c.json(summary)
   } catch (error) {
@@ -106,6 +108,7 @@ function describePublicSharing(write: boolean) {
       401: jsonResponse("The caller must be signed in.", unauthorizedSchema),
       403: jsonResponse("The caller must manage this artifact.", forbiddenSchema),
       404: jsonResponse("The artifact is unavailable.", notFoundSchema),
+      503: jsonResponse("Drive could not read or save the artifact.", publicSharingError),
       ...(write ? {
         409: jsonResponse("The artifact has changed, uses tools, or saves data.", publicSharingError),
         422: jsonResponse("The revision failed its integrity check.", publicSharingError),
@@ -138,6 +141,7 @@ async function publicSharing<T extends { Variables: OrgRouteVariables }>(
 }
 
 export function registerOrgMcpAppCatalogRoutes<T extends { Variables: OrgRouteVariables }>(app: Hono<T>) {
+  registerCloudArtifactRoutes(app)
   app.get(
     "/v1/mcp-apps/:appId/share-link",
     describeRoute({
@@ -152,6 +156,7 @@ export function registerOrgMcpAppCatalogRoutes<T extends { Variables: OrgRouteVa
         401: jsonResponse("The caller must be signed in.", unauthorizedSchema),
         403: jsonResponse("The caller must be an organization member.", forbiddenSchema),
         404: jsonResponse("The artifact or feature is unavailable.", notFoundSchema),
+        503: jsonResponse("Drive could not read the artifact.", publicSharingError),
       },
     }),
     orgMemberRoute(),
@@ -186,7 +191,7 @@ export function registerOrgMcpAppCatalogRoutes<T extends { Variables: OrgRouteVa
     description: "Compiles React source and publishes it as a new artifact in a new private Plugin named after its title, exactly as create_app does for an agent. The artifact has no tools and no saved data; build it in chat to give it either. Requires the artifactsCli feature and permission to create a Plugin.",
     responses: { 200: jsonResponse("The published artifact.", deployResponse), ...deployFailures },
   }), orgMemberRoute(), resolveMemberTeamsMiddleware, requireFeature("artifactsCli", DEPLOY_OFF), jsonValidator(deployCreate),
-  (c) => deploy(c, (context, storageEnabled) => createMcpApp({ ...c.req.valid("json"), context, resolveTools: noNewTools, storageEnabled })))
+  (c) => deploy(c, (context) => createMcpApp({ ...c.req.valid("json"), context, resolveTools: noNewTools })))
   app.put("/v1/mcp-apps/:appId", describeRoute({
     operationId: "redeployBuiltMcpApp",
     tags: ["Artifacts"],
@@ -195,7 +200,7 @@ export function registerOrgMcpAppCatalogRoutes<T extends { Variables: OrgRouteVa
     description: "Compiles React source and publishes it as the next revision of an artifact, exactly as update_app does for an agent. The artifact keeps its tools, saved data and public link. Requires the artifactsCli feature, editor access to the artifact, and the revision the caller last saw.",
     responses: { 200: jsonResponse("The published revision.", deployResponse), ...deployFailures },
   }), orgMemberRoute(), resolveMemberTeamsMiddleware, requireFeature("artifactsCli", DEPLOY_OFF), paramValidator(appParams), jsonValidator(deployReplace),
-  (c) => deploy(c, (context, storageEnabled) => updateMcpApp({ ...c.req.valid("json"), appId: c.req.valid("param").appId, context, resolveTools: noNewTools, storageEnabled })))
+  (c) => deploy(c, (context) => updateMcpApp({ ...c.req.valid("json"), appId: c.req.valid("param").appId, context, resolveTools: noNewTools })))
   app.get(
     "/v1/mcp-apps",
     describeRoute({
